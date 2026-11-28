@@ -1,0 +1,161 @@
+{
+  "bindings": {
+    "container": "container",
+    "lid": "lid",
+    "support": "table"
+  },
+  "objectPaths": {
+    "container": "/World/Container",
+    "ground": "/World/Ground",
+    "lid": "/World/Lid",
+    "table": "/World/Table"
+  },
+  "geometry": {
+    "container": {
+      "initialPose": [
+        -0.18,
+        -0.025,
+        0.78225,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.105016999,
+        -0.075246997,
+        -0.037689999
+      ],
+      "localMax": [
+        0.105016999,
+        0.075246997,
+        0.037689999
+      ]
+    },
+    "ground": {
+      "initialPose": [
+        0.0,
+        0.0,
+        -0.025,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -100.0,
+        -100.0,
+        -0.025
+      ],
+      "localMax": [
+        100.0,
+        100.0,
+        0.025
+      ]
+    },
+    "lid": {
+      "initialPose": [
+        0.19,
+        -0.015,
+        0.74945,
+        0.9950041770935059,
+        0.0,
+        0.0,
+        0.09983329888606922
+      ],
+      "localMin": [
+        -0.105499998,
+        -0.075499997,
+        -0.005274
+      ],
+      "localMax": [
+        0.105499998,
+        0.075499997,
+        0.005274
+      ]
+    },
+    "table": {
+      "initialPose": [
+        0.0920139,
+        0.1453668,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.96289463,
+        -0.554976285,
+        0.0
+      ],
+      "localMax": [
+        0.77886683,
+        0.26461137,
+        0.743542597
+      ]
+    }
+  },
+  "contactActorPaths": [
+    "/World/Container",
+    "/World/Container/Collision_00",
+    "/World/Container/Collision_01",
+    "/World/Container/Collision_02",
+    "/World/Container/Collision_03",
+    "/World/Container/Collision_04",
+    "/World/Container/Collision_05",
+    "/World/Container/Collision_06",
+    "/World/Container/Collision_07",
+    "/World/Container/Collision_08",
+    "/World/Container/Collision_09",
+    "/World/Container/Collision_10",
+    "/World/Container/Collision_11",
+    "/World/Container/Collision_12",
+    "/World/Container/Collision_13",
+    "/World/Container/Collision_14",
+    "/World/Container/Collision_15",
+    "/World/Ground",
+    "/World/Lid",
+    "/World/Lid/Collision_0_1",
+    "/World/Lid/Collision_0_2",
+    "/World/Lid/Collision_0_3",
+    "/World/Lid/Collision_1_1",
+    "/World/Lid/Collision_1_2",
+    "/World/Lid/Collision_1_3",
+    "/World/Lid/Collision_2_0",
+    "/World/Lid/Collision_2_1",
+    "/World/Lid/Collision_2_2",
+    "/World/Lid/Collision_2_3",
+    "/World/Lid/Collision_2_4",
+    "/World/Lid/Collision_3_1",
+    "/World/Lid/Collision_3_2",
+    "/World/Lid/Collision_3_3",
+    "/World/Lid/Collision_4_1",
+    "/World/Lid/Collision_4_2",
+    "/World/Lid/Collision_4_3",
+    "/World/Table/E_body_2",
+    "/World/Table/E_body_2/P_187804ab40893cd9",
+    "/World/Table/E_body_2/P_2860db28ad668cd9",
+    "/World/Table/E_button1_9",
+    "/World/Table/E_button1_9/P_13949d6091c90cd9",
+    "/World/Table/E_button1_9/P_ef41cdbfcb090cd9",
+    "/World/Table/E_button2_10",
+    "/World/Table/E_button2_10/P_b2f89137db3d0cd9",
+    "/World/Table/E_button2_10/P_f8e7dcb900c70cd9",
+    "/World/Table/E_button3_8",
+    "/World/Table/E_button3_8/P_7248679c31c10cd9",
+    "/World/Table/E_button_1",
+    "/World/Table/E_button_1/P_5ce2db7c3fc90cd9",
+    "/World/Table/E_button_1/P_ab216331d4725fc",
+    "/World/Table/E_leg_3",
+    "/World/Table/E_leg_3/P_cb91a8c3d2a239d9",
+    "/World/Table/E_table_4",
+    "/World/Table/E_table_4/E_part1_7/P_384b798797996cd9",
+    "/World/Table/E_table_4/E_part1_7/P_4f2dfe01d7a24cd9",
+    "/World/Table/E_table_4/E_part2_5/P_73aff5dee3a90cd9",
+    "/World/Table/E_table_4/E_part3_6/P_bdf7c28213490cd9",
+    "/World/Table/TaskSupport"
+  ],
+  "controlRateHz": 20,
+  "rimMinNormalizedRadius": 0.8935029556500658
+}

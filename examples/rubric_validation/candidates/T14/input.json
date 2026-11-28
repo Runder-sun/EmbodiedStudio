@@ -1,0 +1,317 @@
+{
+  "objectPaths": {
+    "brush": "/World/Brush",
+    "debris_0": "/World/debris_0",
+    "debris_1": "/World/debris_1",
+    "debris_2": "/World/debris_2",
+    "debris_3": "/World/debris_3",
+    "debris_4": "/World/debris_4",
+    "debris_5": "/World/debris_5",
+    "debris_6": "/World/debris_6",
+    "debris_7": "/World/debris_7",
+    "dustpan": "/World/Dustpan",
+    "support_floor": "/World/SupportFloor",
+    "table": "/World/Table"
+  },
+  "geometry": {
+    "brush": {
+      "initialPose": [
+        -0.25,
+        -0.08,
+        0.7851426,
+        0.7071067811865476,
+        0.7071067811865475,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.018742237,
+        -0.041392822,
+        -0.125137687
+      ],
+      "localMax": [
+        0.018657764,
+        0.041407183,
+        0.124862298
+      ]
+    },
+    "debris_0": {
+      "initialPose": [
+        -0.035,
+        -0.14,
+        0.7477426,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.007,
+        -0.005,
+        -0.004
+      ],
+      "localMax": [
+        0.007,
+        0.005,
+        0.004
+      ]
+    },
+    "debris_1": {
+      "initialPose": [
+        0.012,
+        -0.18,
+        0.7487426,
+        0.963630453208623,
+        0.0,
+        0.0,
+        0.2672383760782569
+      ],
+      "localMin": [
+        -0.0085,
+        -0.006,
+        -0.005
+      ],
+      "localMax": [
+        0.0085,
+        0.006,
+        0.005
+      ]
+    },
+    "debris_2": {
+      "initialPose": [
+        0.067,
+        -0.115,
+        0.7482426,
+        0.8571673007021123,
+        0.0,
+        0.0,
+        0.5150380749100542
+      ],
+      "localMin": [
+        -0.0065,
+        -0.008,
+        -0.0045
+      ],
+      "localMax": [
+        0.0065,
+        0.008,
+        0.0045
+      ]
+    },
+    "debris_3": {
+      "initialPose": [
+        0.105,
+        -0.215,
+        0.7477426,
+        0.688354575693754,
+        0.0,
+        0.0,
+        0.7253743710122876
+      ],
+      "localMin": [
+        -0.01,
+        -0.0055,
+        -0.004
+      ],
+      "localMax": [
+        0.01,
+        0.0055,
+        0.004
+      ]
+    },
+    "debris_4": {
+      "initialPose": [
+        0.156,
+        -0.15,
+        0.7492426,
+        0.469471562785891,
+        0.0,
+        0.0,
+        0.8829475928589269
+      ],
+      "localMin": [
+        -0.006,
+        -0.007,
+        -0.0055
+      ],
+      "localMax": [
+        0.006,
+        0.007,
+        0.0055
+      ]
+    },
+    "debris_5": {
+      "initialPose": [
+        0.205,
+        -0.205,
+        0.7482426,
+        0.2164396139381029,
+        0.0,
+        0.0,
+        0.9762960071199334
+      ],
+      "localMin": [
+        -0.008,
+        -0.005,
+        -0.0045
+      ],
+      "localMax": [
+        0.008,
+        0.005,
+        0.0045
+      ]
+    },
+    "debris_6": {
+      "initialPose": [
+        0.244,
+        -0.105,
+        0.7477426,
+        -0.052335956242943835,
+        0.0,
+        0.0,
+        0.9986295347545739
+      ],
+      "localMin": [
+        -0.0075,
+        -0.0065,
+        -0.004
+      ],
+      "localMax": [
+        0.0075,
+        0.0065,
+        0.004
+      ]
+    },
+    "debris_7": {
+      "initialPose": [
+        0.114,
+        -0.065,
+        0.7487426,
+        -0.3173046564050922,
+        0.0,
+        0.0,
+        0.9483236552061993
+      ],
+      "localMin": [
+        -0.0055,
+        -0.005,
+        -0.005
+      ],
+      "localMax": [
+        0.0055,
+        0.005,
+        0.005
+      ]
+    },
+    "dustpan": {
+      "initialPose": [
+        0.18,
+        0.16,
+        0.7679426,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.092139713,
+        -0.139878437,
+        -0.024274301
+      ],
+      "localMax": [
+        0.091860302,
+        0.140121594,
+        0.023725705
+      ]
+    },
+    "support_floor": {
+      "initialPose": [
+        0.0,
+        0.0,
+        -0.035,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -4.0,
+        -4.0,
+        -0.035
+      ],
+      "localMax": [
+        4.0,
+        4.0,
+        0.035
+      ]
+    },
+    "table": {
+      "initialPose": [
+        0.092,
+        0.145,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.96289463,
+        -0.554976285,
+        0.0
+      ],
+      "localMax": [
+        0.77886683,
+        0.26461137,
+        0.743542597
+      ]
+    }
+  },
+  "io": {
+    "streams": {
+      "contacts_headers": {
+        "actorPaths": [
+          "/World/Brush",
+          "/World/Brush/collision/model",
+          "/World/Dustpan",
+          "/World/Dustpan/collision/model",
+          "/World/SupportFloor",
+          "/World/Table/E_body_2",
+          "/World/Table/E_body_2/P_187804ab40893cd9",
+          "/World/Table/E_body_2/P_2860db28ad668cd9",
+          "/World/Table/E_button1_9",
+          "/World/Table/E_button1_9/P_13949d6091c90cd9",
+          "/World/Table/E_button1_9/P_ef41cdbfcb090cd9",
+          "/World/Table/E_button2_10",
+          "/World/Table/E_button2_10/P_b2f89137db3d0cd9",
+          "/World/Table/E_button2_10/P_f8e7dcb900c70cd9",
+          "/World/Table/E_button3_8",
+          "/World/Table/E_button3_8/P_7248679c31c10cd9",
+          "/World/Table/E_button_1",
+          "/World/Table/E_button_1/P_5ce2db7c3fc90cd9",
+          "/World/Table/E_button_1/P_ab216331d4725fc",
+          "/World/Table/E_leg_3",
+          "/World/Table/E_leg_3/P_cb91a8c3d2a239d9",
+          "/World/Table/E_table_4",
+          "/World/Table/E_table_4/E_part1_7/P_384b798797996cd9",
+          "/World/Table/E_table_4/E_part1_7/P_4f2dfe01d7a24cd9",
+          "/World/Table/E_table_4/E_part2_5/P_73aff5dee3a90cd9",
+          "/World/Table/E_table_4/E_part3_6/P_bdf7c28213490cd9",
+          "/World/TableCollision_foot_0",
+          "/World/TableCollision_foot_1",
+          "/World/TableCollision_leg_0",
+          "/World/TableCollision_leg_1",
+          "/World/TableCollision_slab",
+          "/World/debris_0",
+          "/World/debris_1",
+          "/World/debris_2",
+          "/World/debris_3",
+          "/World/debris_4",
+          "/World/debris_5",
+          "/World/debris_6",
+          "/World/debris_7"
+        ]
+      }
+    }
+  }
+}

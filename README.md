@@ -62,6 +62,10 @@ For the full suite, run `python -m tests.run_suite` in a Linux Isaac Sim environ
 
 </details>
 
+## Layout and rubric validation
+
+[Room comparisons, scoring examples, and blind replay](docs/quality-validation.md) cover room-by-room reviews and both kinds of grading error.
+
 ## Recording performance
 
 The recorder keeps directly readable JSONL and confirms each control step after its durable index publication. See the [release notes and two-group qualification](docs/recording-performance.md) for recovery, export helpers and measured throughput.

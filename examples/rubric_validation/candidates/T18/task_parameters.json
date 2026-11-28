@@ -1,0 +1,200 @@
+{
+  "bindings": {
+    "phone": "phone",
+    "stand": "phone_stand",
+    "user": "user_side",
+    "workspace": "work_surface"
+  },
+  "objectPaths": {
+    "desk": "/World/Desk",
+    "desk_mat": "/World/DeskMat",
+    "ground": "/World/Ground",
+    "phone": "/World/objects/o_70686f6e65",
+    "phone_stand": "/World/Stand",
+    "user_side": "/World/PalmRest"
+  },
+  "contactActorPaths": [
+    "/World/Desk/E_body_2",
+    "/World/Desk/E_body_2/P_187804ab40893cd9",
+    "/World/Desk/E_body_2/P_2860db28ad668cd9",
+    "/World/Desk/E_button1_9",
+    "/World/Desk/E_button1_9/P_13949d6091c90cd9",
+    "/World/Desk/E_button1_9/P_ef41cdbfcb090cd9",
+    "/World/Desk/E_button2_10",
+    "/World/Desk/E_button2_10/P_b2f89137db3d0cd9",
+    "/World/Desk/E_button2_10/P_f8e7dcb900c70cd9",
+    "/World/Desk/E_button3_8",
+    "/World/Desk/E_button3_8/P_7248679c31c10cd9",
+    "/World/Desk/E_button_1",
+    "/World/Desk/E_button_1/P_5ce2db7c3fc90cd9",
+    "/World/Desk/E_button_1/P_ab216331d4725fc",
+    "/World/Desk/E_leg_3",
+    "/World/Desk/E_leg_3/P_cb91a8c3d2a239d9",
+    "/World/Desk/E_table_4",
+    "/World/Desk/E_table_4/E_part1_7/P_384b798797996cd9",
+    "/World/Desk/E_table_4/E_part1_7/P_4f2dfe01d7a24cd9",
+    "/World/Desk/E_table_4/E_part2_5/P_73aff5dee3a90cd9",
+    "/World/Desk/E_table_4/E_part3_6/P_bdf7c28213490cd9",
+    "/World/DeskMat",
+    "/World/Ground",
+    "/World/MatEdge",
+    "/World/PalmRest",
+    "/World/PalmRest/Pad",
+    "/World/Stand",
+    "/World/Stand/Model/Back",
+    "/World/Stand/Model/BackPad",
+    "/World/Stand/Model/Base",
+    "/World/Stand/Model/CradleNeck",
+    "/World/Stand/Model/Foot_L_B",
+    "/World/Stand/Model/Foot_L_F",
+    "/World/Stand/Model/Foot_R_B",
+    "/World/Stand/Model/Foot_R_F",
+    "/World/Stand/Model/LipPad_L",
+    "/World/Stand/Model/LipPad_R",
+    "/World/Stand/Model/Lip_L",
+    "/World/Stand/Model/Lip_R",
+    "/World/Stand/Model/RearBrace",
+    "/World/Stand/Model/SeatPad",
+    "/World/Stand/Model/Shelf",
+    "/World/objects/o_70686f6e65",
+    "/World/objects/o_70686f6e65/collision"
+  ],
+  "geometry": {
+    "desk": {
+      "initialPose": [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.96289463,
+        -0.554976285,
+        0.0
+      ],
+      "localMax": [
+        0.77886683,
+        0.26461137,
+        0.743542597
+      ]
+    },
+    "desk_mat": {
+      "initialPose": [
+        -0.02,
+        -0.17,
+        0.7461425974291882,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.367500007,
+        -0.232500002,
+        -0.0006
+      ],
+      "localMax": [
+        0.367500007,
+        0.232500002,
+        0.0006
+      ]
+    },
+    "ground": {
+      "initialPose": [
+        -0.09,
+        -0.14,
+        -0.02,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -1.700000048,
+        -1.350000024,
+        -0.02
+      ],
+      "localMax": [
+        1.700000048,
+        1.350000024,
+        0.02
+      ]
+    },
+    "phone": {
+      "initialPose": [
+        -0.16,
+        -0.19,
+        0.7514425974291881,
+        -0.7071067811865475,
+        0.7071067811865476,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.032424998,
+        -0.004155,
+        -0.065749995
+      ],
+      "localMax": [
+        0.032424998,
+        0.004155,
+        0.065749995
+      ]
+    },
+    "phone_stand": {
+      "initialPose": [
+        0.135,
+        -0.025,
+        0.7469425974291881,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.056000002,
+        -0.0485,
+        0.0
+      ],
+      "localMax": [
+        0.056000002,
+        0.0765,
+        0.132428313
+      ]
+    },
+    "user_side": {
+      "initialPose": [
+        -0.02,
+        -0.365,
+        0.7545425974291882,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "localMin": [
+        -0.200000003,
+        -0.0285,
+        -0.008
+      ],
+      "localMax": [
+        0.200000003,
+        0.0285,
+        0.008
+      ]
+    }
+  },
+  "standLipHullPoint": [
+    -0.0427,
+    -0.031,
+    0.04046
+  ],
+  "standTopHullPoint": [
+    -0.045499999,
+    0.022238163,
+    0.132428313
+  ]
+}

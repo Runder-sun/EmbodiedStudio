@@ -1,0 +1,843 @@
+{
+  "id": "H03",
+  "instruction": "书桌面向用餐者/使用者一侧（-Y 侧）。把笔记本放在使用者前方的桌面上，把便利贴盒放在笔记本右侧，把水杯放在便利贴盒后方，三者互不重叠并平稳放置。",
+  "bindings": {
+    "table": "table",
+    "notebook": "notebook",
+    "sticky_box": "sticky_box",
+    "cup": "cup"
+  },
+  "parameters": {
+    "geometry": {
+      "table": {
+        "path": "/World/table",
+        "initialPose": [
+          0,
+          0,
+          0.72,
+          1,
+          0,
+          0,
+          0
+        ],
+        "localMin": [
+          -0.7,
+          -0.5,
+          -0.03
+        ],
+        "localMax": [
+          0.7,
+          0.5,
+          0.03
+        ],
+        "localHullVertices": [
+          [
+            -0.7,
+            -0.5,
+            -0.03
+          ],
+          [
+            -0.7,
+            -0.5,
+            0.03
+          ],
+          [
+            -0.7,
+            0.5,
+            -0.03
+          ],
+          [
+            -0.7,
+            0.5,
+            0.03
+          ],
+          [
+            0.7,
+            -0.5,
+            -0.03
+          ],
+          [
+            0.7,
+            -0.5,
+            0.03
+          ],
+          [
+            0.7,
+            0.5,
+            -0.03
+          ],
+          [
+            0.7,
+            0.5,
+            0.03
+          ]
+        ]
+      },
+      "notebook": {
+        "path": "/World/notebook",
+        "initialPose": [
+          -0.35,
+          0.18,
+          0.761,
+          1,
+          0,
+          0,
+          0
+        ],
+        "localMin": [
+          -0.105,
+          -0.13,
+          -0.01
+        ],
+        "localMax": [
+          0.105,
+          0.13,
+          0.01
+        ],
+        "localHullVertices": [
+          [
+            -0.105,
+            -0.13,
+            -0.01
+          ],
+          [
+            -0.105,
+            -0.13,
+            0.01
+          ],
+          [
+            -0.105,
+            0.13,
+            -0.01
+          ],
+          [
+            -0.105,
+            0.13,
+            0.01
+          ],
+          [
+            0.105,
+            -0.13,
+            -0.01
+          ],
+          [
+            0.105,
+            -0.13,
+            0.01
+          ],
+          [
+            0.105,
+            0.13,
+            -0.01
+          ],
+          [
+            0.105,
+            0.13,
+            0.01
+          ]
+        ]
+      },
+      "sticky_box": {
+        "path": "/World/sticky_box",
+        "initialPose": [
+          -0.12,
+          0.24,
+          0.771,
+          1,
+          0,
+          0,
+          0
+        ],
+        "localMin": [
+          -0.05,
+          -0.045,
+          -0.02
+        ],
+        "localMax": [
+          0.05,
+          0.045,
+          0.02
+        ],
+        "localHullVertices": [
+          [
+            -0.05,
+            -0.045,
+            -0.02
+          ],
+          [
+            -0.05,
+            -0.045,
+            0.02
+          ],
+          [
+            -0.05,
+            0.045,
+            -0.02
+          ],
+          [
+            -0.05,
+            0.045,
+            0.02
+          ],
+          [
+            0.05,
+            -0.045,
+            -0.02
+          ],
+          [
+            0.05,
+            -0.045,
+            0.02
+          ],
+          [
+            0.05,
+            0.045,
+            -0.02
+          ],
+          [
+            0.05,
+            0.045,
+            0.02
+          ]
+        ]
+      },
+      "cup": {
+        "path": "/World/cup",
+        "initialPose": [
+          0.31,
+          -0.2,
+          0.803,
+          1,
+          0,
+          0,
+          0
+        ],
+        "localMin": [
+          -0.042,
+          -0.042,
+          -0.052
+        ],
+        "localMax": [
+          0.042,
+          0.042,
+          0.052
+        ],
+        "localHullVertices": [
+          [
+            0.042,
+            0.0,
+            -0.052
+          ],
+          [
+            0.042,
+            0.0,
+            0.052
+          ],
+          [
+            0.041192982,
+            0.008193794,
+            -0.052
+          ],
+          [
+            0.041192982,
+            0.008193794,
+            0.052
+          ],
+          [
+            0.03880294,
+            0.016072704,
+            -0.052
+          ],
+          [
+            0.03880294,
+            0.016072704,
+            0.052
+          ],
+          [
+            0.034921724,
+            0.02333395,
+            -0.052
+          ],
+          [
+            0.034921724,
+            0.02333395,
+            0.052
+          ],
+          [
+            0.029698485,
+            0.029698485,
+            -0.052
+          ],
+          [
+            0.029698485,
+            0.029698485,
+            0.052
+          ],
+          [
+            0.02333395,
+            0.034921724,
+            -0.052
+          ],
+          [
+            0.02333395,
+            0.034921724,
+            0.052
+          ],
+          [
+            0.016072704,
+            0.03880294,
+            -0.052
+          ],
+          [
+            0.016072704,
+            0.03880294,
+            0.052
+          ],
+          [
+            0.008193794,
+            0.041192982,
+            -0.052
+          ],
+          [
+            0.008193794,
+            0.041192982,
+            0.052
+          ],
+          [
+            0.0,
+            0.042,
+            -0.052
+          ],
+          [
+            0.0,
+            0.042,
+            0.052
+          ],
+          [
+            -0.008193794,
+            0.041192982,
+            -0.052
+          ],
+          [
+            -0.008193794,
+            0.041192982,
+            0.052
+          ],
+          [
+            -0.016072704,
+            0.03880294,
+            -0.052
+          ],
+          [
+            -0.016072704,
+            0.03880294,
+            0.052
+          ],
+          [
+            -0.02333395,
+            0.034921724,
+            -0.052
+          ],
+          [
+            -0.02333395,
+            0.034921724,
+            0.052
+          ],
+          [
+            -0.029698485,
+            0.029698485,
+            -0.052
+          ],
+          [
+            -0.029698485,
+            0.029698485,
+            0.052
+          ],
+          [
+            -0.034921724,
+            0.02333395,
+            -0.052
+          ],
+          [
+            -0.034921724,
+            0.02333395,
+            0.052
+          ],
+          [
+            -0.03880294,
+            0.016072704,
+            -0.052
+          ],
+          [
+            -0.03880294,
+            0.016072704,
+            0.052
+          ],
+          [
+            -0.041192982,
+            0.008193794,
+            -0.052
+          ],
+          [
+            -0.041192982,
+            0.008193794,
+            0.052
+          ],
+          [
+            -0.042,
+            0.0,
+            -0.052
+          ],
+          [
+            -0.042,
+            0.0,
+            0.052
+          ],
+          [
+            -0.041192982,
+            -0.008193794,
+            -0.052
+          ],
+          [
+            -0.041192982,
+            -0.008193794,
+            0.052
+          ],
+          [
+            -0.03880294,
+            -0.016072704,
+            -0.052
+          ],
+          [
+            -0.03880294,
+            -0.016072704,
+            0.052
+          ],
+          [
+            -0.034921724,
+            -0.02333395,
+            -0.052
+          ],
+          [
+            -0.034921724,
+            -0.02333395,
+            0.052
+          ],
+          [
+            -0.029698485,
+            -0.029698485,
+            -0.052
+          ],
+          [
+            -0.029698485,
+            -0.029698485,
+            0.052
+          ],
+          [
+            -0.02333395,
+            -0.034921724,
+            -0.052
+          ],
+          [
+            -0.02333395,
+            -0.034921724,
+            0.052
+          ],
+          [
+            -0.016072704,
+            -0.03880294,
+            -0.052
+          ],
+          [
+            -0.016072704,
+            -0.03880294,
+            0.052
+          ],
+          [
+            -0.008193794,
+            -0.041192982,
+            -0.052
+          ],
+          [
+            -0.008193794,
+            -0.041192982,
+            0.052
+          ],
+          [
+            -0.0,
+            -0.042,
+            -0.052
+          ],
+          [
+            -0.0,
+            -0.042,
+            0.052
+          ],
+          [
+            0.008193794,
+            -0.041192982,
+            -0.052
+          ],
+          [
+            0.008193794,
+            -0.041192982,
+            0.052
+          ],
+          [
+            0.016072704,
+            -0.03880294,
+            -0.052
+          ],
+          [
+            0.016072704,
+            -0.03880294,
+            0.052
+          ],
+          [
+            0.02333395,
+            -0.034921724,
+            -0.052
+          ],
+          [
+            0.02333395,
+            -0.034921724,
+            0.052
+          ],
+          [
+            0.029698485,
+            -0.029698485,
+            -0.052
+          ],
+          [
+            0.029698485,
+            -0.029698485,
+            0.052
+          ],
+          [
+            0.034921724,
+            -0.02333395,
+            -0.052
+          ],
+          [
+            0.034921724,
+            -0.02333395,
+            0.052
+          ],
+          [
+            0.03880294,
+            -0.016072704,
+            -0.052
+          ],
+          [
+            0.03880294,
+            -0.016072704,
+            0.052
+          ],
+          [
+            0.041192982,
+            -0.008193794,
+            -0.052
+          ],
+          [
+            0.041192982,
+            -0.008193794,
+            0.052
+          ]
+        ]
+      }
+    },
+    "objectPaths": {
+      "table": "/World/table",
+      "notebook": "/World/notebook",
+      "sticky_box": "/World/sticky_box",
+      "cup": "/World/cup"
+    },
+    "actorPaths": [
+      "/World/cup",
+      "/World/cup/shape_0",
+      "/World/notebook",
+      "/World/notebook/shape_0",
+      "/World/sticky_box",
+      "/World/sticky_box/shape_0",
+      "/World/table/shape_0"
+    ],
+    "io": {
+      "schema": "sceneagent-native-io-v1",
+      "clock": {
+        "physicsRateHz": 120,
+        "controlRateHz": 20
+      },
+      "streams": {
+        "notebook_pose": {
+          "source": {
+            "reader": "rigid_pose",
+            "path": "/World/notebook"
+          },
+          "dtype": "float32",
+          "shape": [
+            7
+          ],
+          "units": [
+            "m",
+            "m",
+            "m",
+            "unitless",
+            "unitless",
+            "unitless",
+            "unitless"
+          ],
+          "frame": "world_wxyz",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "notebook_velocity": {
+          "source": {
+            "reader": "rigid_velocity",
+            "path": "/World/notebook"
+          },
+          "dtype": "float32",
+          "shape": [
+            6
+          ],
+          "units": [
+            "m/s",
+            "m/s",
+            "m/s",
+            "rad/s",
+            "rad/s",
+            "rad/s"
+          ],
+          "frame": "world",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "sticky_box_pose": {
+          "source": {
+            "reader": "rigid_pose",
+            "path": "/World/sticky_box"
+          },
+          "dtype": "float32",
+          "shape": [
+            7
+          ],
+          "units": [
+            "m",
+            "m",
+            "m",
+            "unitless",
+            "unitless",
+            "unitless",
+            "unitless"
+          ],
+          "frame": "world_wxyz",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "sticky_box_velocity": {
+          "source": {
+            "reader": "rigid_velocity",
+            "path": "/World/sticky_box"
+          },
+          "dtype": "float32",
+          "shape": [
+            6
+          ],
+          "units": [
+            "m/s",
+            "m/s",
+            "m/s",
+            "rad/s",
+            "rad/s",
+            "rad/s"
+          ],
+          "frame": "world",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "cup_pose": {
+          "source": {
+            "reader": "rigid_pose",
+            "path": "/World/cup"
+          },
+          "dtype": "float32",
+          "shape": [
+            7
+          ],
+          "units": [
+            "m",
+            "m",
+            "m",
+            "unitless",
+            "unitless",
+            "unitless",
+            "unitless"
+          ],
+          "frame": "world_wxyz",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "cup_velocity": {
+          "source": {
+            "reader": "rigid_velocity",
+            "path": "/World/cup"
+          },
+          "dtype": "float32",
+          "shape": [
+            6
+          ],
+          "units": [
+            "m/s",
+            "m/s",
+            "m/s",
+            "rad/s",
+            "rad/s",
+            "rad/s"
+          ],
+          "frame": "world",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false
+        },
+        "contacts_headers": {
+          "source": {
+            "reader": "contact_report",
+            "path": "/World/Physics",
+            "actors": [
+              "/World/notebook",
+              "/World/sticky_box",
+              "/World/cup"
+            ],
+            "field": "headers"
+          },
+          "dtype": "uint64",
+          "shape": [
+            null,
+            13
+          ],
+          "units": "native_integer_fields",
+          "frame": "native_identity",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false,
+          "actorPaths": [
+            "/World/cup",
+            "/World/cup/shape_0",
+            "/World/notebook",
+            "/World/notebook/shape_0",
+            "/World/sticky_box",
+            "/World/sticky_box/shape_0",
+            "/World/table/shape_0"
+          ],
+          "columns": [
+            "eventCode",
+            "actor0NativeId",
+            "actor1NativeId",
+            "collider0NativeId",
+            "collider1NativeId",
+            "proto0",
+            "proto1",
+            "offset",
+            "count",
+            "actor0PathIndex",
+            "actor1PathIndex",
+            "collider0PathIndex",
+            "collider1PathIndex"
+          ]
+        },
+        "contacts_points": {
+          "source": {
+            "reader": "contact_report",
+            "path": "/World/Physics",
+            "actors": [
+              "/World/notebook",
+              "/World/sticky_box",
+              "/World/cup"
+            ],
+            "field": "points"
+          },
+          "dtype": "float32",
+          "shape": [
+            null,
+            3
+          ],
+          "units": "m",
+          "frame": "world",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false,
+          "actorPaths": [
+            "/World/cup",
+            "/World/cup/shape_0",
+            "/World/notebook",
+            "/World/notebook/shape_0",
+            "/World/sticky_box",
+            "/World/sticky_box/shape_0",
+            "/World/table/shape_0"
+          ],
+          "columns": [
+            "x",
+            "y",
+            "z"
+          ]
+        },
+        "contacts_impulses": {
+          "source": {
+            "reader": "contact_report",
+            "path": "/World/Physics",
+            "actors": [
+              "/World/notebook",
+              "/World/sticky_box",
+              "/World/cup"
+            ],
+            "field": "impulses"
+          },
+          "dtype": "float32",
+          "shape": [
+            null,
+            3
+          ],
+          "units": "N*s",
+          "frame": "world",
+          "origin": "native_output",
+          "rateHz": 120,
+          "required": true,
+          "visibleToPolicy": false,
+          "actorPaths": [
+            "/World/cup",
+            "/World/cup/shape_0",
+            "/World/notebook",
+            "/World/notebook/shape_0",
+            "/World/sticky_box",
+            "/World/sticky_box/shape_0",
+            "/World/table/shape_0"
+          ],
+          "columns": [
+            "x",
+            "y",
+            "z"
+          ]
+        }
+      },
+      "ports": {}
+    }
+  },
+  "measurements": {},
+  "evaluation": {},
+  "recording": {},
+  "execution": {
+    "physicalSeconds": 30
+  }
+}

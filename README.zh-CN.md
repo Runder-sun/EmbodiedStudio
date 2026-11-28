@@ -62,6 +62,10 @@ python -m tests.run_suite tests.test_runtime tests.test_planned_motion tests.tes
 
 </details>
 
+## 多房间与评分验证
+
+[逐房复核、评分候选和盲测工具](docs/quality-validation.md) 包含实际布局对照、正反评分案例及可复算结果。
+
 ## 记录与交付性能
 
 原始 JSONL 可直接读取，每个控制步在轨迹和索引持久发布后确认。[版本说明与两组并行验证](docs/recording-performance.md) 包含中断恢复、交付工具和实际吞吐。

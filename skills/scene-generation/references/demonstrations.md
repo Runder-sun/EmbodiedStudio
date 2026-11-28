@@ -31,3 +31,5 @@ Use the existing progress record to indicate whether you are developing the expe
 ## Checking scores against actual execution
 
 Use `npm run --silent scene -- rubric-audit PROJECT EPISODE` when a recorded behavior appears to satisfy the task but its score is false or unavailable. Review individual near misses, check for false negatives from excessively narrow thresholds, and compare with counterexamples. The original execution and score remain available for independent consumers.
+
+When `rubric-audit` identifies a blocker, check whether the full request makes it necessary. Compare a candidate on the original immutable facts. Inspect a positive at the allowed boundary, ordinary solver motion, and a same-end-state counterexample. Preserve a missing observation as Unknown and keep the original physical result and score. See [task-specific scoring guidance](api.md#writing-and-reviewing-task-specific-success-conditions).

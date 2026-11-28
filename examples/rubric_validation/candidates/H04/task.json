@@ -1,0 +1,69 @@
+{
+  "id": "H04",
+  "instruction": "拿起绿色方块放入右侧收纳盒中并稳定释放，同时不要移动干扰圆柱。",
+  "bindings": {
+    "table": "table",
+    "mat": "mat",
+    "green_cube": "green_cube",
+    "distractor_cyl": "distractor_cyl",
+    "target_bin": "target_bin"
+  },
+  "parameters": {
+    "objectPaths": {
+      "table": "/World/table",
+      "mat": "/World/mat",
+      "green_cube": "/World/green_cube",
+      "distractor_cyl": "/World/distractor_cyl",
+      "target_bin": "/World/target_bin"
+    },
+    "cubeLocalMin": [
+      -0.03,
+      -0.03,
+      -0.03
+    ],
+    "cubeLocalMax": [
+      0.03,
+      0.03,
+      0.03
+    ],
+    "matTopZ": 0.756,
+    "binPose": [
+      0.28,
+      0,
+      0.75,
+      1,
+      0,
+      0,
+      0
+    ],
+    "binInteriorMin": [
+      -0.122,
+      -0.117,
+      0.006
+    ],
+    "binInteriorMax": [
+      0.122,
+      0.117,
+      0.035
+    ],
+    "contactActorPaths": [
+      "/World/distractor_cyl",
+      "/World/distractor_cyl/shape_0",
+      "/World/green_cube",
+      "/World/green_cube/shape_0",
+      "/World/mat/shape_0",
+      "/World/table/shape_0",
+      "/World/target_bin/shape_0",
+      "/World/target_bin/shape_1",
+      "/World/target_bin/shape_2",
+      "/World/target_bin/shape_3",
+      "/World/target_bin/shape_4"
+    ]
+  },
+  "measurements": {},
+  "evaluation": {},
+  "recording": {},
+  "execution": {
+    "physicalSeconds": 30
+  }
+}
