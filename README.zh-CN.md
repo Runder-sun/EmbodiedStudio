@@ -62,6 +62,10 @@ python -m tests.run_suite tests.test_runtime tests.test_planned_motion tests.tes
 
 </details>
 
+## 记录与交付性能
+
+原始 JSONL 可直接读取，每个控制步在轨迹和索引持久发布后确认。[版本说明与两组并行验证](docs/recording-performance.md) 包含中断恢复、交付工具和实际吞吐。
+
 ## 许可证
 
 参见[源码许可证](LICENSE)和[第三方组件条款](THIRD_PARTY.md)。资产、模型和数据集按各自来源的许可使用。

@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import time
+import threading
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -20,6 +21,10 @@ HEADROOM_MIB = 1024
 
 
 class GpuBusy(RuntimeError):
+    pass
+
+
+class GpuCapacityError(ValueError):
     pass
 
 
@@ -37,9 +42,9 @@ def configured_peak(root, payload):
     return value['defaultPeakMiB']
 
 
-def memory_snapshot(device):
+def _memory_snapshot(device, *, timeout=10):
     result = subprocess.run(['nvidia-smi', '-q', '-x', '-i', str(device['index'])],
-                            capture_output=True, text=True, check=True, timeout=10)
+                            capture_output=True, text=True, check=True, timeout=timeout)
     cards = ET.fromstring(result.stdout).findall('gpu')
     if len(cards) != 1 or cards[0].findtext('uuid') != device['uuid']:
         raise ValueError('assigned GPU index does not match its actual UUID')
@@ -54,11 +59,18 @@ def memory_snapshot(device):
     if total is None or free is None or not 0 <= free <= total:
         raise ValueError('unavailable GPU memory measurement')
     used = {}
+    unknown = set()
     for app in card.findall('processes/process_info'):
         pid, memory = app.findtext('pid', ''), mib(app.findtext('used_memory'))
         if pid.isdecimal() and memory is not None:
             used[int(pid)] = max(used.get(int(pid), 0), memory)
-    return total, free, used
+        elif pid.isdecimal():
+            unknown.add(int(pid))
+    return total, free, used, unknown - used.keys()
+
+
+def memory_snapshot(device):
+    return _memory_snapshot(device)[:3]
 
 
 def process_lease(pid):
@@ -71,6 +83,74 @@ def process_lease(pid):
                      if v.startswith(marker)), None)
     except (OSError, UnicodeError):
         return None
+
+
+def _belongs_to_worker(pid, worker_pid, worker_token, proc=Path('/proc')):
+    """Include the worker's private-session descendants, even after a sandbox clears its environment."""
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            fields = (proc/str(pid)/'stat').read_text().rsplit(') ',1)[1].split()
+        except (OSError, IndexError):
+            return None
+        if pid == worker_pid:
+            return fields[19] == worker_token
+        pid = int(fields[1])
+    return False
+
+
+class WorkerMemorySamples:
+    """Diagnostic high-water samples; these never change admission or job outcomes."""
+    def __init__(self, directory, payload, snapshot, driver, peak, identity):
+        self.path = directory/'gpu-memory.json'
+        self.worker = identity['pid'], identity['processToken']
+        self.device = payload['device']
+        self.done = threading.Event()
+        self.report = {'schema':'sceneagent-worker-gpu-samples-v1', 'device':self.device, 'driver':driver,
+            'runtimeSnapshot':str(snapshot), 'reservedMiB':peak, 'headroomMiB':HEADROOM_MIB if peak is not None else None,
+            'workerPid':self.worker[0], 'workerToken':self.worker[1],
+            'selection':'automatic' if payload.get('deviceCandidates') else 'pinned',
+            'intervalSeconds':2, 'samples':0, 'queryErrors':0, 'partialSamples':0,
+            'observedPeakMiB':None, 'peakProcessCount':0, 'scope':'sampled attributed processes on the assigned UUID',
+            **{k:payload[k] for k in ('operation','projectId','jobId','revision','sourceHash','taskIds',
+                                      'taskId','cameraIds','cameraId','robotSetupRef') if k in payload}}
+        self.thread = threading.Thread(target=self.run,daemon=True,name='gpu-memory-samples')
+
+    def sample(self):
+        _,_,used,unknown = _memory_snapshot(self.device,timeout=2)
+        owners = {pid:_belongs_to_worker(pid,*self.worker) for pid in used.keys() | unknown}
+        amounts = [amount for pid,amount in used.items() if owners[pid]]
+        self.report['samples'] += 1
+        if None in owners.values() or any(owners[pid] for pid in unknown):
+            self.report['partialSamples'] += 1
+        peak = sum(amounts)
+        if amounts and (self.report['observedPeakMiB'] is None or peak > self.report['observedPeakMiB']):
+            self.report.update(observedPeakMiB=peak,peakProcessCount=len(amounts),peakAtUnixMs=time.time_ns()//1_000_000)
+            return True
+        return False
+
+    def save(self, status):
+        from runtime.records import atomic_json
+        try:
+            atomic_json(self.path,dict(self.report,status=status))
+        except OSError as error:
+            print('GPU memory diagnostic write failed: '+str(error),file=sys.stderr)
+
+    def run(self):
+        self.save('sampling')
+        while not self.done.is_set():
+            try:
+                if self.sample():
+                    self.save('sampling')
+            except (OSError, ValueError, IndexError, ET.ParseError, subprocess.SubprocessError):
+                self.report['queryErrors'] += 1
+            self.done.wait(self.report['intervalSeconds'])
+        self.save('finished')
+
+    def close(self):
+        self.done.set()
+        self.thread.join()
 
 
 @dataclass
@@ -239,7 +319,7 @@ def reserve_gpu(root, device, peak_mib, *, wait=True, legacy_barrier=False, isol
                     fcntl.flock(gate, fcntl.LOCK_EX)
                     total, free, used = memory_snapshot(device)
                     if peak_mib+HEADROOM_MIB > total:
-                        raise ValueError('GPU reservation exceeds the device capacity')
+                        raise GpuCapacityError('GPU reservation exceeds the device capacity')
                     pending = _unfulfilled(ledger, used)
                     reason = f'{free} MiB free, {pending} MiB already reserved, {peak_mib} MiB requested'
                     if free >= pending+peak_mib+HEADROOM_MIB:
@@ -265,6 +345,30 @@ def reserve_gpu(root, device, peak_mib, *, wait=True, legacy_barrier=False, isol
                     record.unlink()
         finally:
             held.close()
+
+
+@contextmanager
+def reserve_available(root, devices, peak_mib):
+    """Each attempt uses the same atomic per-device reservation as a pinned job."""
+    if (not isinstance(devices, list) or not devices
+            or any(not isinstance(d, dict) or d.get('index') not in (0,1,2) for d in devices)):
+        raise ValueError('automatic GPU admission requires configured devices 0, 1 or 2')
+    while True:
+        feasible = False
+        for device in devices:
+            with ExitStack() as stack:
+                try:
+                    lease = stack.enter_context(reserve_gpu(root, device, peak_mib, wait=False, legacy_barrier=True))
+                except GpuCapacityError:
+                    continue
+                except GpuBusy:
+                    feasible = True
+                    continue
+                yield device, lease
+                return
+        if not feasible:
+            raise GpuCapacityError('GPU reservation exceeds every configured device capacity')
+        time.sleep(2)
 
 
 def main():

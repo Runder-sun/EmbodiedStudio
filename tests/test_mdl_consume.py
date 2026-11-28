@@ -155,16 +155,17 @@ class MdlConsumerProcessTests(unittest.TestCase):
             def frozen(_, request):
                 context = contexts[request['revision']]
                 return context[:4]
-            def case_source(_,project,directory,manifest,world,task_id,ids,**options):
-                return {'revision':manifest['revision'],'taskId':task_id}, {'transitions':[{'executedAction':{}}]}
+            def cases(_,project,directory,manifest,world,ids,*,interface_sources,required):
+                interface_sources[(manifest['revision'],'t')] = ({'revision':manifest['revision'],'taskId':'t'},
+                    {'transitions':[{'executedAction':{}}]})
+                return [{'passed':True}]
             def fresh(*args,**options):
                 return self.summary(root,options['output_parent'],args[3]['revision'])
             def evidence(root,directory,manifest,world,output,source,batch,episode_ref,**options):
                 return {'passed':True,'revision':manifest['revision'],'taskId':'t','episodeRef':episode_ref},set(),{'networkBlocked':True}
             with ExitStack() as stack:
                 stack.enter_context(patch.object(worker,'frozen',side_effect=frozen))
-                stack.enter_context(patch.object(worker,'validation_cases',return_value=[{'passed':True}]))
-                stack.enter_context(patch.object(worker,'_case_interface_source',side_effect=case_source))
+                stack.enter_context(patch.object(worker,'validation_cases',side_effect=cases))
                 stack.enter_context(patch.object(worker,'_interface_source',return_value=first[5]))
                 stack.enter_context(patch.object(worker,'_interface_evidence',side_effect=evidence))
                 dispatch = stack.enter_context(patch.object(worker,'_consumer_interface_episode',side_effect=fresh))

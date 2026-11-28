@@ -181,6 +181,27 @@ class MixedRuntimeConsumptionTests(unittest.TestCase):
                 worker.save(root/result['artifactRef'],{k:v for k,v in result.items() if k!='artifactRef'})
                 with self.assertRaisesRegex(ValueError,'original child'):consumption.consume(payload,root,result)
 
+    def test_new_outer_seal_binds_each_verified_child_without_expanding_its_files(self):
+        from runtime import consumption
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve();payload=self.fixture(root)
+            groups,reports=self.reports(root,payload);modes=[]
+            def child(group,work,execute,*,compact):
+                self.assertTrue(compact)
+                modes.append(execute)
+                work.mkdir(parents=True,exist_ok=True)
+                seal=work/'candidate.json'
+                if execute:seal.write_text('checked fixture child')
+                return reports[groups.index(group)], {seal}, hashlib.sha256(seal.read_bytes()).hexdigest()
+            with patch.object(consumption,'native',side_effect=child):
+                files=set()
+                result=consumption.consume(payload,root,seal_files=files)
+                self.assertEqual(consumption.consume(payload,root,result),files)
+                self.assertEqual(modes,[True,True,False,False])
+                (root/result['runtimeGroups'][0]['candidateRef']).write_text('different candidate')
+                with self.assertRaisesRegex(ValueError,'verified evidence'):
+                    consumption.consume(payload,root,result)
+
     @unittest.skipUnless(sys.platform=='linux','actual Linux process-group ownership')
     def test_cancelling_outer_worker_terminates_original_kernel_and_its_child(self):
         from runtime import jobs

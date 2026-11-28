@@ -142,7 +142,7 @@ export function publicProject(project) {
     && (!generation?.recordOnlyVideos || project.delivery?.recordOnlyVideos === true)
     && project.delivery?.requirementVersion === generation?.requirementVersion && project.delivery?.requestHash === generation?.requestHash;
   const delivery = project.delivery ? { ...pick(project.delivery, ['accepted', 'status', 'revision', 'generationId', 'requirementVersion', 'deliveryId', 'artifactRef', 'consumerArtifactRef', 'requiredOutputs', 'environmentRefs', 'schema', 'assessedBy', 'reviewSkipped', 'checksSkipped', 'recordOnlyVideos', 'recordOnlyTaskIds', 'videos']),
-    ...(project.delivery.producedArtifacts ? { producedArtifacts: pick(project.delivery.producedArtifacts, ['schema', 'passed', 'manifestRef', 'sha256', 'frozenManifestRef', 'environmentRoot', 'artifactRef', 'products']) } : {}),
+    ...(project.delivery.producedArtifacts ? { producedArtifacts: pick(project.delivery.producedArtifacts, ['schema', 'passed', 'manifestRef', 'sha256', 'frozenManifestRef', 'environmentRoot', 'artifactRef', 'reportSha256', 'fileCount', 'totalBytes', 'products']) } : {}),
     ...(!deliveryCurrent && project.delivery.accepted ? { accepted: false, status: 'incomplete' } : {}),
     missing: project.delivery.missing?.slice(0, 20).map(short),
     products: Object.fromEntries(Object.entries(project.delivery.products || {}).map(([key, value]) => [key, resultSummary(value)])) } : null;
@@ -467,9 +467,18 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
     if (closing || publishTimer) return;
     publishTimer = setTimeout(() => { publishTimer = null; emit({ kind: 'state', state: snapshot() }); }, 150);
   };
-  const saveSoon = () => {
-    if (closing || saveTimer) return;
-    saveTimer = setTimeout(() => { saveTimer = null; track(store.save()); }, 200);
+  const pendingProjects = new Set();
+  const savePending = () => {
+    const [id] = pendingProjects;
+    const single = pendingProjects.size === 1;
+    pendingProjects.clear();
+    return store.save(single ? id : undefined);
+  };
+  const saveSoon = projectId => {
+    if (closing) return;
+    pendingProjects.add(projectId);
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => { saveTimer = null; track(savePending()); }, 200);
   };
   const track = promise => {
     const task = promise.catch(error => emit({ kind: 'error', error: error.message })).finally(() => background.delete(task));
@@ -527,12 +536,17 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
 
   function registerArtifacts(project, value) {
     project.artifactRefs ||= [];
-    if (typeof value === 'string' && value.startsWith(`projects/${project.id}/`)) {
-      try {
-        remoteFiles.validateArtifactPath(value);
-        if (!project.artifactRefs.includes(value)) project.artifactRefs.push(value);
-      } catch {}
-    } else if (value && typeof value === 'object') Object.values(value).forEach(child => registerArtifacts(project, child));
+    const known = new Set(project.artifactRefs);
+    function collect(item) {
+      if (typeof item === 'string' && item.startsWith(`projects/${project.id}/`) && !known.has(item)) {
+        try {
+          remoteFiles.validateArtifactPath(item);
+          known.add(item);
+          project.artifactRefs.push(item);
+        } catch {}
+      } else if (item && typeof item === 'object') Object.values(item).forEach(collect);
+    }
+    collect(value);
   }
   for (const project of store.projects) { registerArtifacts(project, project.jobs); registerArtifacts(project, project.delivery); }
 
@@ -668,7 +682,7 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
           message.content = params.item.text || message.content || ''; message.status = 'completed';
         }
         if (!child && event.method === 'turn/started') project.activeTurnId = params.turn.id;
-        if (event.method === 'item/completed' && ['fileChange', 'commandExecution'].includes(params.item?.type)) await store.sourceSnapshot(project.id, params.item.id);
+        if (event.method === 'item/completed' && ['fileChange', 'commandExecution'].includes(params.item?.type)) await store.sourceSnapshot(project.id, params.item.id, {incremental:true});
         if (!child && event.method === 'turn/completed') {
           for (const [id, approval] of approvals) if (approval.projectId === project.id && (!approval.params?.turnId || approval.params.turnId === params.turn.id)) approvals.delete(id);
           track(host.approvalsChanged(project));
@@ -686,9 +700,14 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
           }
         }
       }
-      if (['turn/started', 'turn/completed', 'bridge/status', 'serverRequest/resolved', 'item/completed', 'error'].includes(event.method)) await store.save();
-      else saveSoon();
-      emit({ kind: 'codex', projectId: project?.id, child, ...event }); publish();
+      if (['turn/started', 'turn/completed', 'bridge/status', 'serverRequest/resolved', 'item/completed', 'error'].includes(event.method)) {
+        pendingProjects.add(event.method === 'bridge/status' ? undefined : project?.id);
+        clearTimeout(saveTimer); saveTimer = null;
+        await savePending();
+      } else saveSoon(project?.id);
+      if (event.method !== 'turn/diff/updated') {
+        emit({ kind: 'codex', projectId: project?.id, child, ...event }); publish();
+      }
     }).catch(error => emit({ kind: 'error', error: error.message }));
     return eventQueue;
   };
@@ -718,7 +737,7 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
       `生成时显式使用 scene-generation 技能，按需读其 references/api.md；仅在本次 requiredOutputs 包含 demonstrations 时自主试验并产出可独立重跑的冻结闭环行为程序。完整项目与生成任务标识以当前输入为准。\n` +
       (project.generation?.recordOnlyVideos ? recordingInstruction(project)
         : '源程序保留在工作台主机，资产与执行数据在仿真主机。你自主召集直接子代理 scene_quality_review 专职独立审核；它不兼任作者、不再委派，按技能独立审核，你自主修正并复审当前版本。交付提供 review 原生最终指针，宿主只核回执来源、当前版本绑定和固定执行集合，本次选定产物的消费者检查技术完整性；具体质量由内部审核者判断。\n') +
-      (!project.generation?.recordOnlyVideos && project.generation?.deliveryContract === 'producer-exports-v1' ? `本次采用 producer-exports-v1 交付合同：你及子代理可写本工程 delivery/ 和仿真主机的 ${config.remoteRoot}/projects/${project.id}/delivery/；在其中自主编写、运行和修复交付程序与隔离依赖，按 references/delivery.md 输出并实际读取本次选定产物，内部审核回执绑定 producedArtifacts 清单。物理源不得导入 delivery/，修格式无需重建场景。\n` : '') +
+      (!project.generation?.recordOnlyVideos && project.generation?.deliveryContract === 'producer-exports-v1' ? `本次采用 producer-exports-v1 交付合同：你及子代理可写本工程 delivery/ 和4090的 ${config.remoteRoot}/projects/${project.id}/delivery/；在其中自主编写、运行和修复交付程序与隔离依赖，按 references/delivery.md 输出并实际读取本次选定产物，内部审核回执绑定 producedArtifacts 清单。物理源不得导入 delivery/，修格式无需重建场景。\n` : '') +
       (!project.generation?.recordOnlyVideos && project.generation?.videoOnly ? '本次 videoOnly=true：机器人产品只交完整原始执行视频及来源映射，不生成 LeRobot/HDF5 或训练数据。按 references/delivery.md 的仅视频合同交付；真实执行、成功证据和独立内审仍保留。\n' : '') +
       `你及所有子代理可写当前生成工程的源程序和必要辅助文件，以及仿真主机当前数据根 ${config.remoteRoot}/assets/imports/${project.id}/ 或 ${config.remoteRoot}/assets/imports/robots/${project.id}/ 下的独立新目录。已有库文件、其他工程与旧仓库保持只读；不执行模型附带脚本。Studio 内核目录中的 src、runtime、tests、skills、配置、宿主状态与服务均只读。普通超时由你读取原作业阶段、performance和实际预算，诊断后调整项目或workerTimeoutSeconds并决定新的有意尝试；不要原样盲目重跑，不降低原任务或必要记录要求。只有确认重大阻碍无法在项目与公开执行权限内解决时，用generation_wait_system说明实际证据及为何现有处理手段不足，收到回执后结束当前轮次，由系统开发代理处理；不得为修改系统源码、配置、技能或服务自行修复、申请提权或重启服务。`;
   }
@@ -934,10 +953,22 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
     } finally { openingJobs.delete(project.id); }
   }
 
+  function registeredDelivery(project, sha) {
+    const ref = `projects/${project.id}/deliveries/artifacts/${sha}/manifest.json`;
+    return /^[a-f0-9]{64}$/.test(sha) && [project.delivery, ...project.jobs.map(job => job.delivery)]
+      .some(delivery => delivery?.producedArtifacts?.frozenManifestRef === ref);
+  }
+
   async function serveArtifact(request, response, project, filename, url) {
     const relative = url.searchParams.get('file');
     remoteFiles.validateArtifactPath(relative);
-    if (!relative.startsWith(`projects/${project.id}/`) || !project.artifactRefs?.includes(relative) || path.posix.basename(relative) !== decodeURIComponent(filename)) throw Object.assign(new Error('产物不存在或不属于这个项目'), { status: 404 });
+    const missing = () => Object.assign(new Error('产物不存在或不属于这个项目'), {status:404});
+    if (!relative.startsWith(`projects/${project.id}/`) || path.posix.basename(relative) !== decodeURIComponent(filename)) throw missing();
+    if (!project.artifactRefs?.includes(relative)) {
+      const [, , folder, scope, sha, ...parts] = relative.split('/');
+      if (folder !== 'deliveries' || scope !== 'artifacts' || !parts.length || !registeredDelivery(project,sha)
+        || !(await remoteFiles.deliveryFilePage(project.id,sha,0,parts.join('/'))).found) throw missing();
+    }
     const info = await remoteFiles.statRemoteFile(relative);
     const range = parseRange(request.headers.range, info.size);
     if (range === false) { response.writeHead(416, { 'Content-Range': `bytes */${info.size}` }); response.end(); return; }
@@ -1024,6 +1055,10 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
       if (parts[0] === 'api' && parts[1] === 'projects' && parts[2]) {
         const project = store.get(parts[2]);
         if (parts.length === 3 && request.method === 'GET') return json(response, publicProject(project));
+        if (parts[3] === 'delivery-files' && parts.length === 5 && request.method === 'GET') {
+          if (!registeredDelivery(project,parts[4])) throw Object.assign(new Error('交付清单不存在'), {status:404});
+          return json(response, await remoteFiles.deliveryFilePage(project.id,parts[4], Number(url.searchParams.get('offset') || 0)));
+        }
         if (parts[3] === 'sources') {
           if (request.method === 'GET') return json(response, await store.sources(project.id));
           if (request.method === 'PUT') {

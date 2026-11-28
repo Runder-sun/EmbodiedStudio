@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -19,6 +21,7 @@ from runtime.scene import valid_id
 # Child counters stay in memory; only existing progress/business boundaries persist them.
 _timing = None
 _parent_timing = None
+_verified_pixels = ContextVar("verified_pixels",default=None)
 
 
 def worker_timeout(payload):
@@ -53,6 +56,14 @@ def measure(name, parent=None):
             row['state'] = 'failed' if failed else 'completed'
 
 
+def rubric_cpu_sample(seconds):
+    # Child-reported CPU time is diagnostic only and never affects grading or its budget.
+    if _timing is not None and type(seconds) in (float,int) and 0 <= seconds < 1e8:
+        row = _timing['document']['groups'].setdefault('rubricEvaluatorCpu', {'seconds':0.,'count':0,'failedCount':0})
+        row['seconds'] += seconds
+        row['count'] += 1
+
+
 def _diagnostic_error(error):
     try:
         print('performance diagnostic incomplete: ' + str(error), file=sys.stderr, flush=True)
@@ -72,7 +83,7 @@ def start_performance(directory, payload):
     for name in ('projectId', 'revision'):
         if payload.get(name) is not None:
             document[name] = payload[name]
-    _timing = {'directory': Path(directory), 'document': document}
+    _timing = {'directory': Path(directory), 'document': document, 'startCounter':time.perf_counter()}
 
 
 @contextmanager
@@ -495,14 +506,47 @@ def payload_digest(payload):
 
 
 def file_digest(path):
-    content = Path(path).read_bytes()
-    return {'bytes': len(content), 'sha256': hashlib.sha256(content).hexdigest()}
+    value = hashlib.sha256()
+    size = 0
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+            value.update(block)
+            size += len(block)
+    return {'bytes': size, 'sha256': value.hexdigest()}
 
 
-def write_candidate(directory, payload, result, files, barriers, termination=None):
+def rollout_output_files(root, payload, result):
+    project = root/'projects'/valid_id(payload['projectId'])
+    revision = valid_id(result['revision'])
+    paths = {project/'revisions'/revision/'manifest.json'}
+    directories = set()
+    for episode in result['episodes']:
+        directories.add(project/'episodes'/valid_id(episode['episode']))
+        for field, category in (('behaviorRef','behaviors'), ('robotSetupRef','robot-setups')):
+            ref = episode.get(field)
+            if ref:
+                path = Path(ref)
+                if (path.name != 'manifest.json' or len(path.parts) != 5
+                        or path.parts[:3] != ('projects', project.name, category)):
+                    raise ValueError('rollout source reference outside project')
+                directories.add(project/category/valid_id(path.parent.name))
+                if field == 'robotSetupRef':
+                    directories.add(project/'revisions'/revision)
+    for directory in directories:
+        if directory.resolve() != directory or not directory.is_dir():
+            raise ValueError('rollout output must be a private ordinary directory')
+        for path in directory.rglob('*'):
+            if path.is_symlink():
+                raise ValueError('rollout output contains an indirect file')
+            if path.is_file():
+                paths.add(path)
+    return paths
+
+
+def write_candidate(directory, payload, result, files, barriers, termination=None, *, rollout_seal=False):
     root = Path(payload['root']).resolve()
     atomic_json(Path(directory) / 'candidate.json', {
-        'schema': 'sceneagent-worker-candidate-v3', 'engine': 'isaacsim', 'physics': 'physx', 'operation': payload['operation'],
+        'schema': 'sceneagent-rollout-seal-v1' if rollout_seal else 'sceneagent-worker-candidate-v3', 'engine': 'isaacsim', 'physics': 'physx', 'operation': payload['operation'],
         'requestHash': payload_digest(payload), 'businessExitCode': 0,
         'workerTimeoutSeconds': worker_timeout(payload),
         'terminationMode': (termination or {}).get('terminationMode', 'official_fast_shutdown'),
@@ -511,7 +555,7 @@ def write_candidate(directory, payload, result, files, barriers, termination=Non
         'files': {str(Path(path).resolve().relative_to(root)): file_digest(path) for path in files}})
 
 
-def verify_candidate(directory, payload, exit_code, required_files):
+def verify_candidate(directory, payload, exit_code, required_files, *, sealed_sha256=None):
     if exit_code != 0:
         detail = ''
         try:
@@ -540,8 +584,13 @@ def verify_candidate(directory, payload, exit_code, required_files):
         except OSError:
             pass
         raise RuntimeError(f'Isaac worker exit is not success: {exit_code}' + detail)
-    candidate = json.loads((Path(directory) / 'candidate.json').read_text())
-    if candidate.get('schema') != 'sceneagent-worker-candidate-v3' or candidate.get('requestHash') != payload_digest(payload):
+    raw = (Path(directory)/'candidate.json').read_bytes()
+    if sealed_sha256 is not None and hashlib.sha256(raw).hexdigest() != sealed_sha256:
+        raise ValueError('candidate differs from the observed exit seal')
+    candidate = json.loads(raw)
+    del raw
+    rollout_seal = candidate.get('schema') == 'sceneagent-rollout-seal-v1' and payload['operation'] == 'rollout'
+    if (not rollout_seal and candidate.get('schema') != 'sceneagent-worker-candidate-v3') or candidate.get('requestHash') != payload_digest(payload):
         raise ValueError('worker candidate request identity mismatch')
     if (worker_timeout({'workerTimeoutSeconds': candidate.get('workerTimeoutSeconds', 900)}) != worker_timeout(payload)
             or 'workerTimeoutSeconds' in payload and 'workerTimeoutSeconds' not in candidate):
@@ -551,21 +600,109 @@ def verify_candidate(directory, payload, exit_code, required_files):
     if candidate.get('operation') != payload['operation'] or type(candidate.get('businessExitCode')) is not int or candidate['businessExitCode'] != 0:
         raise ValueError('worker candidate business status mismatch')
     no_sdk_allowed = (payload['operation'] in ('prepare', 'consume') or payload['operation'] == 'observe' and payload.get('episode')
-                      or payload['operation'] == 'build' and candidate['result'].get('status') == 'completed')
+                      or payload['operation'] == 'build' and (candidate['result'].get('status') == 'completed'
+                          or candidate['result'].get('bindingOriginRevision') and candidate['result']['bindingOriginRevision'] != candidate['result'].get('revision')
+                          and candidate['result'].get('terminationMode') == 'no_sdk_application'))
     if candidate.get('terminationMode') not in (('official_fast_shutdown', 'no_sdk_application') if no_sdk_allowed else ('official_fast_shutdown',)) or candidate.get('fullVendorCleanupVerified') is not False:
         raise ValueError('unsupported SDK termination contract')
     barriers = candidate.get('barriers', {})
     if set(barriers) != {'records', 'images', 'encoder', 'replicator'} or not all(value is True for value in barriers.values()):
         raise ValueError('worker data write barrier incomplete')
     root = Path(payload['root']).resolve()
-    required = {str(Path(path).resolve().relative_to(root)) for path in required_files(payload, candidate['result'])}
-    if not required or set(candidate.get('files', {})) != required:
-        raise ValueError('worker candidate fixed operation file set mismatch')
-    for name, expected in candidate['files'].items():
-        path = (root / name).resolve()
-        if not path.is_relative_to(root) or not path.is_file() or file_digest(path) != expected:
-            raise ValueError(f'worker artifact missing, truncated or digest mismatch: {name}')
+    witnesses = {}
+    token = _verified_pixels.set(witnesses)
+    try:
+        required = {str(Path(path).resolve().relative_to(root)) for path in required_files(payload, candidate['result'])}
+        sealed = {str(path.relative_to(root)) for path in rollout_output_files(root, payload, candidate['result'])} if rollout_seal else required
+        if not required or not required.issubset(sealed) or set(candidate.get('files', {})) != sealed:
+            raise ValueError('worker candidate fixed operation file set mismatch')
+        for name, expected in candidate['files'].items():
+            path = (root / name).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f'worker artifact missing, truncated or digest mismatch: {name}')
+            if path in witnesses:
+                identity, actual = witnesses[path]
+                if _identity(path.stat()) != identity:raise ValueError('verified PNG changed before publication check')
+            else:
+                actual = file_digest(path)
+            if actual != expected:
+                raise ValueError(f'worker artifact missing, truncated or digest mismatch: {name}')
+    finally:
+        _verified_pixels.reset(token)
     return candidate['result']
+
+
+def first_milestone(name):
+    if _timing is None:
+        return
+    markers = _timing['document'].setdefault('firstMilestones',{})
+    if name not in markers:
+        log = _timing['directory']/'isaac-sdk.log'
+        try:size = log.stat().st_size
+        except OSError:size = None
+        markers[name] = {'workerSeconds':time.perf_counter()-_timing['startCounter'], 'sdkLogBytes':size}
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verify_png(path, expected, shape):
+    import imageio.v2 as imageio
+    with path.open('rb') as stream:
+        identity = _identity(os.fstat(stream.fileno()))
+        data = stream.read()
+        if _identity(os.fstat(stream.fileno())) != identity:
+            raise ValueError('episode image changed while reading')
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('episode camera frame digest mismatch')
+    pixels = imageio.imread(data, format='PNG')
+    if pixels.dtype.name != 'uint8' or pixels.shape != shape:
+        raise ValueError('episode camera frame pixels or digest mismatch')
+    if _identity(path.stat()) != identity:
+        raise ValueError('episode image changed during decode')
+    witnesses = _verified_pixels.get()
+    if witnesses is not None:
+        witnesses[path] = (identity,{'bytes':len(data),'sha256':expected})
+
+
+def sdk_startup_report(directory):
+    log = directory/'isaac-sdk.log'
+    if not log.is_file():
+        return
+    performance_path = directory/'performance.json'
+    document = json.loads(performance_path.read_bytes()) if performance_path.is_file() else {}
+    milestones = document.get('firstMilestones',{})
+    limit = max((m.get('sdkLogBytes') or 0 for m in milestones.values()),default=0)
+    waits, late_waits, cache_paths = {}, {}, []
+    complete = None
+    scanned = 0
+    with log.open('rb') as stream:
+        while scanned < 32*1024*1024:
+            raw = stream.readline(65536)
+            if not raw:
+                break
+            scanned += len(raw)
+            line = raw.decode(errors='replace')
+            if 'driver shader cache path =' in line:
+                cache_paths = re.findall(r"(?:driver shader cache path|shader cache path) = '([^']+)'", line)
+            if 'Waiting for compilation of ray tracing shaders' in line or 'Waiting for RtPso' in line:
+                seconds = re.search(r'(\d+) seconds so far', line)
+                if seconds:
+                    kind = 'pipeline' if 'RtPso' in line else 'driver'
+                    target = waits if complete is None else late_waits
+                    target[kind] = max(target.get(kind, 0), int(seconds[1]))
+            if 'Simulation App Startup Complete' in line:
+                stamp = re.search(r'\[([0-9,]+)ms\]',line)
+                complete = int(stamp[1].replace(',',''))/1000 if stamp else None
+            if complete is not None and scanned >= limit:
+                break
+    counters = document.get('groups',{})
+    atomic_json(directory/'sdk-startup.json', {'schema':'sceneagent-sdk-startup-v1',
+        'startupCompleteLogSeconds':complete, 'loggedShaderWaitLowerBoundsSeconds':waits,
+        'postStartupShaderWaitLowerBoundsSeconds':late_waits,'firstMilestones':milestones,
+        'reportedCachePaths':cache_paths, 'logBytesInspected':scanned,
+        'captureRenderCalls':counters.get('render',{}).get('count')})
 
 
 def assign_device(device, environment):
@@ -584,7 +721,7 @@ def assign_device(device, environment):
     if len(driver.split('.')) < 2 or not all(part.isdecimal() for part in driver.split('.')):
         raise ValueError('assigned GPU driver version is unavailable or invalid')
     environment.update(CUDA_VISIBLE_DEVICES=device['uuid'], CUDA_DEVICE_ORDER='PCI_BUS_ID',
-                       SCENEAGENT_GPU=str(device['index']))
+                       SCENEAGENT_GPU=str(device['index']), SCENEAGENT_GPU_DRIVER=driver)
     return driver
 
 
@@ -626,6 +763,8 @@ def stop_previous_gpu_workers(root, directory, device):
         if job == directory or not previous.is_file():
             continue
         identity = json.loads(previous.read_text())
+        if identity.get('cpuOnly') is True:
+            continue
         if process_lease(identity['pid']) and _token(identity['pid']) == identity.get('processToken'):
             continue
         if device is not None:
@@ -662,22 +801,43 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
     atomic_json(directory / 'worker-request.json', payload)
     atomic_json(directory / 'worker-parent.json', {'pid': os.getpid(), 'processToken': _token(os.getpid())})
     from contextlib import ExitStack
-    from runtime.consumption import frozen_worker, verify_frozen_candidate
-    from runtime.gpu_reservation import configured_peak, reserve_gpu
-    peak_mib = configured_peak(root, payload)
+    from runtime.consumption import cpu_only_demonstrations, frozen_worker, verify_frozen_candidate
+    from runtime.gpu_reservation import configured_peak, reserve_available, reserve_gpu
+    operation = payload['operation']
+    recorded_frame = (operation == 'observe' and payload.get('episode') and 'cameraIds' not in payload
+                      and payload.get('output') != 'web_preview')
+    local_resource = (operation == 'prepare' and payload.get('resourceFile')
+                      and not any(key in payload for key in ('assetId', 'url', 'sourceFile')))
+    uses_gpu = not (recorded_frame or local_resource or cpu_only_demonstrations(payload,root))
     native_command = command is None
     historical = frozen_worker(payload, root) if native_command else None
-    with ExitStack() as admission:
+    if historical and operation == 'rollout' and payload.get('behavior'):
+        # Older workers write the shared behavior directory in place on first use.
+        from runtime.worker import behavior_snapshot, behavior_sources
+        behavior_snapshot(root, root/'projects'/valid_id(payload['projectId']),
+                          behavior_sources(payload['behavior']), write=True)
+    with ExitStack() as diagnostics, ExitStack() as admission:
         lease = None
-        with measure('gpuLockWait', performance['counters']):
-            if peak_mib is not None:
-                lease = admission.enter_context(reserve_gpu(root, payload.get('device'), peak_mib, legacy_barrier=True,
-                                                          allow_gpu3=payload.get('allowGpu3') is True))
-            else:
-                admission.enter_context(worker_gpu_lock(root, payload.get('device')))
-        if lease is None:
-            # Legacy supervisors own the entire GPU and may clean their old workers.
-            stop_previous_gpu_workers(root, directory, payload.get('device'))
+        if uses_gpu:
+            peak_mib = configured_peak(root, payload)
+            if payload.get('deviceCandidates') and peak_mib is None:
+                raise ValueError('automatic GPU admission requires a configured memory peak')
+            with measure('gpuLockWait', performance['counters']):
+                if payload.get('deviceCandidates') and peak_mib is not None:
+                    device, lease = admission.enter_context(reserve_available(root, payload['deviceCandidates'], peak_mib))
+                    payload = {**payload, 'device': device}
+                    if 'task' in payload:
+                        payload['task'] = {**payload['task'], 'device': device}
+                    performance['payload'] = payload
+                    atomic_json(directory/'worker-request.json', payload)
+                elif peak_mib is not None:
+                    lease = admission.enter_context(reserve_gpu(root, payload.get('device'), peak_mib, legacy_barrier=True,
+                                                              allow_gpu3=payload.get('allowGpu3') is True))
+                else:
+                    admission.enter_context(worker_gpu_lock(root, payload.get('device')))
+            if lease is None:
+                # Legacy supervisors own the entire GPU and may clean their old workers.
+                stop_previous_gpu_workers(root, directory, payload.get('device'))
         if native_command:
             executable = historical['runtimeExecution']['python'] if historical else sys.executable
             script = root/historical['runtimeSnapshotRef']/'runtime/worker.py' if historical else Path(__file__).with_name('worker.py')
@@ -685,9 +845,11 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
                        '--portable', '--portable-root', str(directory / 'kit'), f'--/log/file={directory / "isaac-sdk.log"}']
         environment = dict(os.environ)
         environment.pop('CUDA_VISIBLE_DEVICES', None)
-        if native_command or 'device' in payload:
+        if not uses_gpu:
+            environment['CUDA_VISIBLE_DEVICES'] = ''
+        elif native_command or 'device' in payload:
             driver = assign_device(payload.get('device'), environment)
-        if native_command:
+        if native_command and uses_gpu:
             shaders = root/'cache/isaac-6-trajectory-v5/rtx'/payload['device']['uuid']/driver
             for setting, folder in (('shaderCachePath', 'shadercache'), ('driverShaderCachePath', 'nv_shadercache')):
                 destination, current = shaders/folder, root
@@ -710,6 +872,7 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
             destination.mkdir(parents=True, exist_ok=True)
             environment[key] = str(destination)
         with (directory / 'kit.log').open('ab') as log:
+            sampler = None
             process = identity = worker_started = observed_exit = observed_code = primary = None
 
             def read_identity():
@@ -742,8 +905,20 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
                     identity = {'pid': process.pid, 'members': {}}
                     if lease:
                         identity['gpuReservationId'] = lease.id
+                    if not uses_gpu:
+                        identity['cpuOnly'] = True
                     read_identity()
                     atomic_json(directory / 'worker-process.json', identity)
+                if native_command and uses_gpu and sys.platform.startswith('linux'):
+                    from runtime.gpu_reservation import WorkerMemorySamples
+                    sampler = WorkerMemorySamples(directory,payload,script.parent.parent,driver,peak_mib,identity)
+                    try:
+                        sampler.thread.start()
+                    except RuntimeError as error:
+                        _diagnostic_error(error)
+                        sampler = None
+                    else:
+                        diagnostics.callback(sampler.close)
                 deadline = time.monotonic() + timeout
                 while process.poll() is None:
                     members = _group_members(process.pid)
@@ -760,6 +935,8 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
                 if type(observed_code) is not int:
                     raise RuntimeError('worker wait did not return an actual exit code')
                 observed_exit = time.perf_counter()
+                if sampler is not None:
+                    sampler.done.set()
                 remaining = _group_members(process.pid)
                 if remaining:
                     identity['members'].update(remaining)
@@ -767,7 +944,20 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
                 if lease:
                     stop_process_group(identity, process)
                     lease.finished = True
-                    admission.close()
+                admission.close()  # The SDK and every process in its group have exited.
+                if (observed_code == 0 and native_command and operation == 'rollout'
+                        and directory.parent == root/'jobs' and (directory/'request.json').is_file()):
+                    atomic_json(directory/'worker-exit.json', {'exitCode':0, 'groupExited':True,
+                        'worker':json.loads((directory/'worker-process.json').read_bytes()), 'requestHash':payload_digest(payload),
+                        'envelopeSha256':file_digest(directory/'request.json')['sha256'],
+                        'candidateSha256':file_digest(directory/'candidate.json')['sha256']})
+                    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:os.fsync(fd)
+                    finally:os.close(fd)
+                try:
+                    sdk_startup_report(directory)
+                except (OSError, ValueError) as error:
+                    _diagnostic_error(error)
                 with measure('verification', performance['counters']):
                     if historical and observed_code == 0:
                         return verify_frozen_candidate(historical, directory, payload, observed_code)[0]
@@ -776,6 +966,8 @@ def supervise(payload, required_files, directory=None, command=None, timeout=Non
                 primary = error
                 raise
             finally:
+                if sampler is not None:
+                    sampler.done.set()
                 if lease and process is None:
                     lease.finished = True
                 if process is not None:
@@ -915,20 +1107,125 @@ def submit(snapshot, root, request):
         atomic_json(directory / 'status.json', {'jobId': id, 'requestId': request_id, 'state': 'queued'})
         (directory / 'events.jsonl').touch()
         append_event(directory, {'type': 'submitted', 'jobId': id})
+        executable, frozen_environment = sys.executable, None
+        task = request.get('task',{})
+        if task.get('operation') == 'check' and task.get('revision'):
+            # A check runs directly in the CPU supervisor, without a Kit child.
+            from runtime.consumption import frozen_worker
+            try:
+                binding = frozen_worker({**request, **task},root)
+                if binding:
+                    snapshot = root/binding['runtimeSnapshotRef']/'runtime'
+                    executable = binding['runtimeExecution']['python']
+                    setup = ("import json,sys;sys.path.insert(0,sys.argv[1]);"
+                             "from runtime.simulation import _cpu_environment;print(json.dumps(_cpu_environment()))")
+                    frozen_environment = json.loads(subprocess.check_output(
+                        [executable,'-I','-B','-c',setup,str(snapshot.parent)], timeout=worker_timeout(task)))
+                    frozen_environment['CUDA_VISIBLE_DEVICES'] = ''
+                    atomic_json(directory/'request.json',{'requestHash':request_hash,'payload':request,'runtimeSnapshot':str(snapshot)})
+            except Exception as error:
+                _terminal(directory,'failed',error=f'{type(error).__name__}: {error}')
+                return inspect(root,id)
         with terminal_lock(directory):
             status = json.loads((directory / 'status.json').read_text())
             if status['state'] == 'queued':
                 from runtime.simulation import _cpu_environment
                 with (directory / 'process.log').open('ab') as log:
-                    process = subprocess.Popen([sys.executable, str(snapshot / 'worker.py'), '--execute-job', str(directory)],
+                    process = subprocess.Popen([executable, str(snapshot / 'worker.py'), '--execute-job', str(directory)],
                                                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                               start_new_session=True, close_fds=True, env=_cpu_environment())
+                                               start_new_session=True, close_fds=True, env=frozen_environment or _cpu_environment())
                 import threading
                 threading.Thread(target=process.wait, daemon=True).start()
                 atomic_json(directory / 'status.json', {'jobId': id, 'requestId': request_id, 'state': 'running',
                                                        'pid': process.pid, 'processToken': _token(process.pid),
                                                        'startedAt': time.time()})
         return inspect(root, id)
+
+
+def verification_checkpoint(directory, project, generation):
+    """Bind the supervisor's observed exit to the original request, worker and sealed bytes."""
+    root = directory.parent.parent
+    envelope = json.loads((directory/'request.json').read_bytes())
+    request = envelope['payload']
+    actual = json.loads((directory/'worker-request.json').read_bytes())
+    receipt = json.loads((directory/'worker-exit.json').read_bytes())
+    if (request.get('projectId') != project or request.get('generationId') != generation
+            or request['jobId'] != directory.name or actual['jobId'] != directory.name
+            or actual['operation'] != 'rollout' or actual['root'] != str(root)
+            or receipt != {'exitCode':0, 'groupExited':True, 'requestHash':payload_digest(actual),
+                           'envelopeSha256':file_digest(directory/'request.json')['sha256'],
+                           'candidateSha256':file_digest(directory/'candidate.json')['sha256'],
+                           'worker':json.loads((directory/'worker-process.json').read_bytes())}):
+        raise ValueError('verification recovery requires the original clean exit, scope and unchanged seal')
+    snapshot = Path(envelope['runtimeSnapshot'])
+    if (snapshot.resolve() != snapshot or snapshot.name != 'runtime' or snapshot.parent.parent != root/'runtime'
+            or not re.fullmatch('[a-f0-9]{64}',snapshot.parent.name)):
+        raise ValueError('verification recovery runtime is not a frozen snapshot')
+    h = hashlib.sha256()
+    for path in sorted([*snapshot.glob('*.py'),snapshot/'motion-dependencies.json']):
+        if path.is_symlink():
+            raise ValueError('verification recovery runtime changed')
+        h.update(path.name.encode()+path.read_bytes())
+    if h.hexdigest() != snapshot.parent.name:
+        raise ValueError('verification recovery runtime digest changed')
+    return actual,snapshot
+
+
+def retry_verification(root, job_id, project, generation, attempt):
+    directory = root/'jobs'/valid_id(job_id)
+    attempt = valid_id(attempt)
+    with terminal_lock(directory):
+        status = json.loads((directory/'status.json').read_bytes())
+        archive = directory/'verification-attempts'/attempt
+        request = json.loads((directory/'request.json').read_bytes())['payload']
+        if (request.get('projectId'), request.get('generationId')) != (project,generation):
+            raise ValueError('verification recovery belongs to another job scope')
+        if archive.is_dir() and (archive/'dispatched.json').is_file():
+            return
+        if status['state'] != 'failed':
+            raise ValueError('only failed sealed jobs can resume verification')
+        actual,snapshot = verification_checkpoint(directory,project,generation)
+        archive.mkdir(parents=True,exist_ok=True)
+        for name in ('status.json','failure.json','performance.json'):
+            path = directory/name
+            if path.is_file() and not (archive/name).exists():
+                atomic_json(archive/name,json.loads(path.read_bytes()))
+        from runtime.simulation import _cpu_environment
+        with (archive/'verification.log').open('ab') as log:
+            process = subprocess.Popen([sys.executable,'-B',str(snapshot/'worker.py'),'--resume-verification',str(directory),attempt],
+                stdin=subprocess.DEVNULL,stdout=log,stderr=log,env=_cpu_environment(),start_new_session=True)
+        import threading
+        threading.Thread(target=process.wait,daemon=True).start()
+        identity = {'pid':process.pid,'processToken':_token(process.pid),'verificationAttempt':attempt}
+        atomic_json(directory/'status.json',{**status,**identity,'state':'running','error':None,'finishedAt':None})
+        atomic_json(archive/'dispatched.json',identity)
+        append_event(directory,{'type':'verification_resumed','requestId':attempt,'jobId':job_id})
+
+
+def resume_verification(directory, attempt, required_files, finalize):
+    with terminal_lock(directory):
+        status = json.loads((directory/'status.json').read_bytes())
+        if status['state'] != 'running' or status.get('verificationAttempt') != attempt or status.get('pid') != os.getpid():
+            return
+    def verify(request):
+        actual,_ = verification_checkpoint(directory,request.get('projectId'),request.get('generationId'))
+        from runtime.consumption import frozen_worker, verify_frozen_candidate
+        binding = frozen_worker(actual,directory.parent.parent)
+        checksum = json.loads((directory/'worker-exit.json').read_bytes())['candidateSha256']
+        archive = directory/'verification-attempts'/attempt
+        with performance_context(archive,actual):
+            flush_performance('verification_replay')
+            try:
+                if binding:
+                    result = verify_frozen_candidate(binding,directory,actual,0,sealed_sha256=checksum)[0]
+                else:
+                    result = verify_candidate(directory,actual,0,required_files,sealed_sha256=checksum)
+            except Exception:
+                flush_performance('verification_failed')
+                raise
+            flush_performance('verified',result)
+            return result
+    execute(directory,verify,finalize)
 
 
 def inspect(root, id, action='status', cursor=0, wait_seconds=0):
@@ -938,11 +1235,12 @@ def inspect(root, id, action='status', cursor=0, wait_seconds=0):
     deadline = time.monotonic() + min(30, max(0, float(wait_seconds)))
     while True:
         status = json.loads((directory / 'status.json').read_text())
+        ended_here = False
         if action == 'cancel':
             with terminal_lock(directory):
                 status = json.loads((directory / 'status.json').read_text())
                 if status['state'] in ('queued', 'running'):
-                    worker = _stop_worker(directory)
+                    worker = None if status.get('verificationAttempt') else _stop_worker(directory)
                     stop_process_group(status)
                     _release_stopped_reservation(root, directory, status, worker)
                     (directory / 'result.json').unlink(missing_ok=True)
@@ -950,24 +1248,29 @@ def inspect(root, id, action='status', cursor=0, wait_seconds=0):
                     atomic_json(directory / 'status.json', status)
                     append_event(directory, {'type': 'cancelled', 'jobId': id})
                     _write_performance(directory, status=status)
+                    ended_here = True
         elif status['state'] == 'running' and not (
                 isinstance(status.get('processToken'), str) and status['processToken']
                 and status.get('pid') and _token(status['pid']) == status['processToken']):
             with terminal_lock(directory):
                 status = json.loads((directory / 'status.json').read_text())
                 if status['state'] == 'running':
-                    worker = _stop_worker(directory)
+                    worker = None if status.get('verificationAttempt') else _stop_worker(directory)
                     _release_stopped_reservation(root, directory, status, worker)
                     status.update(state='failed', error='remote process ended without a terminal receipt', finishedAt=time.time())
                     (directory / 'result.json').unlink(missing_ok=True)
                     atomic_json(directory / 'status.json', status)
                     append_event(directory, {'type': 'error', 'error': status['error']})
                     _write_performance(directory, status=status)
+                    ended_here = True
         if status['state'] in ('completed', 'failed', 'cancelled'):
             with terminal_lock(directory):
                 status = json.loads((directory / 'status.json').read_text())
                 if status['state'] in ('completed', 'failed', 'cancelled'):
                     _reconcile_terminal_reservation(root, directory, status)
+        if ended_here and ((directory/'kit/cache/DerivedDataCache').is_dir() or (directory/'interface-caches.json').is_file()):
+            from runtime.cache_maintenance import reap
+            reap(directory)
         events = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]
         if action != 'wait' or status['state'] not in ('queued', 'running') or any(row['sequence'] > cursor for row in events) or time.monotonic() >= deadline:
             break
@@ -1003,3 +1306,6 @@ def execute(directory, runner, finalize=None):
         _terminal(directory, 'failed', error=f'{type(exc).__name__}: {exc}', performance=performance)
     finally:
         _parent_timing = previous
+    if (directory/'kit/cache/DerivedDataCache').is_dir() or (directory/'interface-caches.json').is_file():
+        from runtime.cache_maintenance import reap
+        reap(directory)

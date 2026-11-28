@@ -38,7 +38,7 @@ lines.on('line', line => {
     send({ method: 'serverRequest/resolved', params: { requestId: 'stale-1', threadId: 'thread-1' } });
   }
   if (mode === 'requests') {
-    send({ id: 'approve-1', method: 'item/commandExecution/requestApproval', params: { command: 'ssh simulation-host', threadId: 'thread-1' } });
+    send({ id: 'approve-1', method: 'item/commandExecution/requestApproval', params: { command: 'ssh render-host', threadId: 'thread-1' } });
     send({ id: 99, method: 'item/tool/requestUserInput', params: { questions: [] } });
     send({ method: 'item/agentMessage/delta', params: { delta: '你好' } });
     send({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
@@ -165,10 +165,9 @@ test('RPC errors retain error code and data and clear pending requests', async t
 });
 
 test('request timeouts reject and clear timers without fabricating a result', async t => {
-  const { bridge } = makeBridge('timeout');
+  const { bridge } = makeBridge('timeout', { timeoutMs: 150 });
   t.after(() => bridge.close());
   await bridge.start();
-  bridge.timeoutMs = 150;
   await assert.rejects(bridge.startThread(), /thread\/start timed out/);
   assert.equal(bridge.status().pending, 0);
 });

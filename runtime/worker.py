@@ -1,11 +1,14 @@
-"""Remote operation entry point; the authoritative source lives in the workspace."""
+"""Remote operation entry point; the authoritative source lives on the Mac."""
 from __future__ import annotations
 
 import ast
 import base64
 from dataclasses import asdict
+import fcntl
 import hashlib
+import errno
 import json
+import itertools
 import math
 from copy import deepcopy
 import os
@@ -24,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from runtime.scene import Task, World, revision_key, valid_id
 from runtime.records import atomic_json as save, validate_protocol, validate_publication, has_control_ports
 from runtime.assets import assets
-from runtime.jobs import measure, flush_performance, worker_timeout
+from runtime.jobs import measure, flush_performance, worker_timeout, verify_png, first_milestone
 
 save = measure('artifactWrite')(save)
 
@@ -661,8 +664,89 @@ def native_compile_entry():
         simulation.shutdown(0 if Path('/compile-output/compiled.json').is_file() else 7)
 
 
+def binding_input_digest(audit, snapshot, io, authored, resources, seed, runtime, device, driver):
+    if not device or not driver:
+        return None
+    return revision_key(stage=audit, world=snapshot, io=io, camera=authored['camera'],
+        recording=authored['recordingCameras'], resources=resources, seed=seed,
+        runtime=runtime, device=device, driver=driver)
+
+
+def previous_build(root, project):
+    try:
+        revision = valid_id(json.loads((project/'latest.json').read_bytes())['revision'])
+        directory = project/'revisions'/revision
+        manifest = json.loads((directory/'manifest.json').read_bytes())
+        if (manifest['projectId'] != project.name or manifest['revision'] != revision
+                or manifest['artifacts']['manifest'] != str((directory/'manifest.json').relative_to(root))):
+            return None
+        validate_publication(manifest, root)
+        return directory, manifest
+    except (KeyError, OSError, ValueError, TypeError):
+        return None
+
+
+def share_frozen_dependencies(directory, digests, previous=None):
+    """Identical private files may share an inode inside one immutable revision."""
+    copies = {}
+    for name, checksum in digests.items():
+        if not name.startswith('dependencies/'):
+            continue
+        path = directory/name
+        info = path.stat()
+        key = (checksum, info.st_size, info.st_mode)
+        first = copies.get(key)
+        if first is None and previous and previous[1]['assets'].get(name) == checksum:
+            candidate = previous[0]/name
+            if (candidate.resolve() == candidate and candidate.is_file() and candidate.stat().st_mode == info.st_mode
+                    and candidate.stat().st_size == info.st_size and digest(candidate) == checksum):
+                first = copies[key] = candidate
+        if first is None:
+            if info.st_nlink == 1:
+                copies[key] = path
+        elif not os.path.samefile(first, path):
+            # Nothing in this private build tree is published until its directory is renamed.
+            with tempfile.TemporaryDirectory(dir=path.parent) as stage:
+                link = Path(stage)/'same-content'
+                try:
+                    os.link(first, link)
+                except OSError as error:
+                    if error.errno in (errno.EOPNOTSUPP, errno.EPERM, errno.EMLINK, errno.EXDEV):
+                        continue
+                    raise
+                link.replace(path)
+
+
+def reuse_build_preview(root, project, output, key):
+    """Reuse only checked bytes from the last published build of this project."""
+    try:
+        latest = json.loads((project/'latest.json').read_text())
+        previous = project/'revisions'/valid_id(latest['revision'])
+        manifest = json.loads((previous/'manifest.json').read_text())
+        if (not key or manifest.get('projectId') != project.name or manifest.get('revision') != previous.name
+                or manifest['artifacts']['manifest'] != str((previous/'manifest.json').relative_to(root))
+                or manifest['compiled'].get('previewInputDigest') != key):
+            return False
+        validate_publication(manifest, root)
+        names = ('preview.glb', 'preview-raw.glb', 'preview-evidence.json')
+        expected = {name: (manifest['frozenArtifactDigests'] if name == 'preview.glb' else manifest['assets'])[name]
+                    for name in names}
+        with tempfile.TemporaryDirectory(dir=output) as staging:
+            staged = Path(staging)
+            for name in names:
+                shutil.copyfile(within(previous, name), staged/name)
+                if digest(staged/name) != expected[name]:
+                    return False
+            for name in names:
+                (staged/name).replace(output/name)
+        return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 @measure('build')
 def build(payload, root):
+    from runtime import simulation
     from runtime.simulation import compile_native_world, export_preview
     files = source_files(payload)
     declared_imports = import_locks(files)
@@ -712,17 +796,31 @@ def build(payload, root):
             evaluation_sources(task, files)
         authored = json.loads((temporary/'native-build.json').read_text())
         progress('geometry', '原生依赖审核通过，正在新进程环境中核验实际接口')
-        with measure('nativeBinding'):
-            compiled = compile_native_world(world, temporary, world.io,
-                recording_cameras=authored['recordingCameras'], camera=authored['camera'])
+        runtime_hash = runtime_key()
+        device, driver = os.environ.get('CUDA_VISIBLE_DEVICES'), os.environ.get('SCENEAGENT_GPU_DRIVER')
+        previous = previous_build(root, revisions.parent)
+        binding_key = binding_input_digest(audit, snapshot, world.io, authored, resource_hashes, seed, runtime_hash, device, driver)
+        if binding_key and previous and previous[1].get('bindingInputDigest') == binding_key:
+            compiled = deepcopy(previous[1]['compiled'])
+            binding_origin = previous[1].get('bindingOriginRevision') or previous[1]['revision']
+            progress('binding_reused', '复用相同物理输入的原生接口核验', revision=binding_origin)
+        else:
+            with measure('nativeBinding'):
+                compiled = compile_native_world(world, temporary, world.io,
+                    recording_cameras=authored['recordingCameras'], camera=authored['camera'])
+            binding_origin = None
         compiled['nativeStageAudit'] = 'native-stage-audit.json'
         compiled['rendering'] = {'renderer': 'RealTimePathTracing', 'nativeFrozenStage': True,
             'lightingPixelParity': False, 'fullBSDFVerified': False}
         compiled['physics'] = {'engine': 'isaacsim', 'physics': 'physx', **compiled['io']['clock'],
             'source': 'frozen native USD; runtime initialization recorded separately'}
+        preview_key = revision_key(stage=audit, bindings=compiled['bindings'], usd=compiled['frozenUsdSha256'],
+            runtime=runtime_hash, device=device, driver=driver) if device and driver else None
+        compiled['previewInputDigest'] = preview_key
         preview_error = None
         try:
-            export_preview(temporary/compiled['usd'], temporary/'preview.glb', compiled['bindings'])
+            if not reuse_build_preview(root, revisions.parent, temporary, preview_key):
+                export_preview(temporary/compiled['usd'], temporary/'preview.glb', compiled['bindings'])
         except (ValueError, TypeError, KeyError, RuntimeError, TimeoutError) as exc:
             preview_error = f'{type(exc).__name__}: {exc}'
             for name in ('preview.glb', 'preview-raw.glb', 'preview-evidence.json', 'preview-source.usda'):
@@ -740,7 +838,6 @@ def build(payload, root):
             frozen_names.add('preview.glb')
         assets_locked = {str(path.relative_to(temporary)): digest(path) for path in sorted(temporary.rglob('*'))
             if path.is_file() and str(path.relative_to(temporary)) not in set(files)|frozen_names|set(NATIVE_DIAGNOSTICS.values())}
-        runtime_hash = runtime_key()
         revision = revision_key(sourceFiles=files, assets=assets_locked, runtime=runtime_hash, seed=seed,
             nativeStage=audit, io=compiled['io'])
         directory = revisions/revision
@@ -767,7 +864,10 @@ def build(payload, root):
         manifest = {'schema': 'sceneagent-build-v6', 'engine': 'isaacsim', 'physics': 'physx',
             'status': 'candidate', 'projectId': project_id, 'projectName': payload.get('projectName', project_id),
             'revision': revision, 'seed': seed, 'runtime': runtime_hash,
-            'capabilities': {'stageSplit': True, 'independentBehavior': True, 'robotSetup': True, 'adjustableRubricBudget': True},
+            'bindingInputDigest': binding_key, 'bindingOriginRevision': binding_origin or revision,
+            'bindingDevice': device, 'bindingDriver': driver,
+            'capabilities': {'stageSplit': True, 'independentBehavior': True, 'robotSetup': True, 'adjustableRubricBudget': True, 'pngCompressionLevel':True,
+                'rubricRuntimeContext': True, 'rubricHelpers': True},
             'episodeLimits': {'tasks': {task.id: task.execution for task in tasks}, 'reset': 'frozen_seed_only'},
             'compiled': compiled, 'io': compiled['io'], 'resources': resources,
             'frozenArtifactDigests': {name: digest(temporary/name) for name in sorted(frozen_names)},
@@ -781,11 +881,12 @@ def build(payload, root):
             'runtimeVersions': runtime_versions(), 'runtimeExecution': {'python': sys.executable, 'prefix': sys.prefix,
                 'workerTimeoutParameter': 'workerTimeoutSeconds', 'controllerOutputContract': 'separate-logs-v1'},
             'rendering': compiled['rendering'], 'physicsSpec': compiled['physics'],
-            'terminationMode': 'official_fast_shutdown', 'fullVendorCleanupVerified': False,
+            'terminationMode': 'no_sdk_application' if binding_origin and simulation._app is None else 'official_fast_shutdown', 'fullVendorCleanupVerified': False,
             'artifacts': artifacts, 'limitations': ['原生接口核验不代表具体机器人任务、碰撞精度或任务语义已通过。',
                 '任务评分由冻结生成rubric定义；未知原生读口不自动获得可信资格。']}
         if preview_error:
             manifest['limitations'].append('网页预览不可用；须通过原生观察检查实际场景：'+preview_error)
+        share_frozen_dependencies(temporary, assets_locked, previous)
         save(temporary/'manifest.json', manifest)
         temporary.rename(directory)
         progress('ready', '原生场景、任务和实际接口已冻结', revision=revision)
@@ -812,11 +913,79 @@ def frozen(root, payload):
 
 
 
-def load_environment(directory, manifest, world, output, task, record=True, camera=None, *, episode_id=None, rubric_session=None, cameras=None):
+def build_rubric_context(manifest, io):
+    """Project the active, verified native bindings into public grading facts."""
+    contact_actor_paths = {name: list(spec['actorPaths'])
+        for name, spec in sorted(io['streams'].items()) if spec['source'].get('reader') == 'contact_report'}
+    compiled = manifest.get('compiled', {})
+    robots = {}
+    # World.robot binds its model root in the ordinary semantic object table.
+    for id, path in compiled.get('bindings', {}).get('objectPaths', {}).items():
+        if path == '/World/robot_'+id.encode().hex()+'/model':
+            robots[id] = {'id': id, 'primPath': path}
+            for kind in ('ports', 'streams'):
+                robots[id][kind] = {name[len(id)+1:]: name for name, spec in sorted(io.get(kind, {}).items())
+                    if name.startswith(id+'.') and (spec['source'].get('path') == path
+                        or spec['source'].get('path', '').startswith(path+'/'))}
+    # Installation authoring also returns the actual public profile metadata.
+    for robot in [*compiled.get('robots', []), *(manifest.get('_robotSetup') or {}).get('robots', [])]:
+        metadata = {key: deepcopy(robot[key]) for key in ('id', 'primPath', 'ports', 'streams', 'frames') if key in robot}
+        robots[robot['id']] = {**robots.get(robot['id'], {}), **metadata}
+    agent_robots = [robots[id] for id in sorted(robots)]
+    agent_actor_paths = sorted({path for paths in contact_actor_paths.values() for path in paths
+        if any(path == robot['primPath'] or path.startswith(robot['primPath']+'/') for robot in agent_robots)})
+    return validate_rubric_context({'schema': 'sceneagent-rubric-context-v1',
+        'contactActorPaths': contact_actor_paths, 'agentRobots': agent_robots,
+        'agentActorPaths': agent_actor_paths, 'hasInstalledAgent': bool(agent_robots or io.get('ports'))})
+
+
+def validate_rubric_context(context):
+    def unique_strings(values):
+        return (isinstance(values, list) and all(isinstance(value, str) and value for value in values)
+                and len(values) == len(set(values)))
+
+    if (not isinstance(context, dict) or set(context) != {'schema', 'contactActorPaths', 'agentRobots', 'agentActorPaths', 'hasInstalledAgent'}
+            or context['schema'] != 'sceneagent-rubric-context-v1' or type(context['hasInstalledAgent']) is not bool):
+        raise ValueError('invalid rubric runtime context schema')
+    tables = context['contactActorPaths']
+    robots = context['agentRobots']
+    paths = context['agentActorPaths']
+    if (not isinstance(tables, dict) or any(not isinstance(name, str) or not name or not unique_strings(table)
+            for name, table in tables.items()) or not isinstance(robots, list) or not unique_strings(paths)):
+        raise ValueError('invalid rubric runtime context actor tables')
+    for robot in robots:
+        if (not isinstance(robot, dict) or set(robot)-{'id', 'primPath', 'ports', 'streams', 'frames'}
+                or any(not isinstance(robot.get(key), str) or not robot[key] for key in ('id', 'primPath'))
+                or any(not isinstance(robot[key], dict) for key in ('ports', 'streams', 'frames') if key in robot)):
+            raise ValueError('invalid rubric runtime context robot metadata')
+        for kind in ('ports', 'streams'):
+            names = robot.get(kind, {})
+            if not unique_strings(list(names)) or not unique_strings(list(names.values())):
+                raise ValueError('invalid rubric runtime context robot I/O names')
+    if (not unique_strings([robot['id'] for robot in robots])
+            or not unique_strings([robot['primPath'] for robot in robots])):
+        raise ValueError('duplicate rubric runtime context robot identity')
+    expected = sorted({path for table in tables.values() for path in table
+        if any(path == robot['primPath'] or path.startswith(robot['primPath']+'/') for robot in robots)})
+    if paths != expected or robots and not context['hasInstalledAgent']:
+        raise ValueError('invalid rubric runtime context agent actor paths or installation status')
+    try:
+        if json.loads(json.dumps(context, allow_nan=False)) != context:
+            raise ValueError('rubric runtime context must be finite JSON')
+    except (ValueError, TypeError, OverflowError, RecursionError) as error:
+        raise ValueError('rubric runtime context must be finite JSON') from error
+    return context
+
+
+def load_environment(directory, manifest, world, output, task, record=True, camera=None, *, episode_id=None, rubric_session=None, cameras=None, png_compression_level=6):
     from runtime.simulation import Environment
     camera = camera if camera is not None or cameras is not None else (manifest.get('camera') if not record else None)
+    if record and rubric_session is not None and manifest.get('capabilities', {}).get('rubricRuntimeContext') is True:
+        # Environment verifies this compiled I/O against the active SDK before Recorder.begin.
+        rubric_session.rubric_context = build_rubric_context(manifest, manifest['compiled']['io'])
     env = Environment(deepcopy(manifest['compiled']), world, output, progress, camera, record, task,
-        source_directory=directory, episode_id=episode_id, rubric_session=rubric_session, cameras=cameras)
+        source_directory=directory, episode_id=episode_id, rubric_session=rubric_session, cameras=cameras,
+        **({'png_compression_level':png_compression_level} if png_compression_level != 6 else {}))
     env.resource_refs = deepcopy(manifest.get('resources', {}))
     return env
 
@@ -1102,9 +1271,15 @@ def rubric_entry():
         path.write_text(source)
     sys.path.insert(0, str(directory))
     with contextlib.redirect_stdout(sys.stderr):
-        evaluate = program(sources[setup['sourceRef']], setup['sourceRef'].removesuffix('.py').replace('/', '.'),
-            filename=directory/setup['sourceRef'])['evaluate']
-    print('{"ready":true}', flush=True)
+        module = program(sources[setup['sourceRef']], setup['sourceRef'].removesuffix('.py').replace('/', '.'),
+            filename=directory/setup['sourceRef'])
+        evaluate = module['evaluate']
+        select_arrays = module.get('select_arrays')
+    ready = {'ready': True}
+    if select_arrays is not None:
+        if not callable(select_arrays):raise ValueError('select_arrays must be callable')
+        ready['selectArrays'] = True
+    print(_rubric_json(ready), flush=True)
     for line in sys.stdin:
         try:
             message = json.loads(line)
@@ -1113,10 +1288,21 @@ def rubric_entry():
             if message['phase'] not in ('reset', 'transition'):
                 raise ValueError('unknown rubric phase')
             facts = dict(message['facts'], phase=message['phase'])
+            if select_arrays is not None:
+                with contextlib.redirect_stdout(sys.stderr):
+                    requested = select_arrays(types.SimpleNamespace(**deepcopy(setup['task'])),deepcopy(facts),deepcopy(message['state']))
+                print(_rubric_json({'requestedArrays':requested}), flush=True)
+                if json.loads(sys.stdin.readline()) != {'arraysReady':True}:
+                    raise ValueError('rubric array grant was not confirmed')
+            task_input = types.SimpleNamespace(**deepcopy(setup['task']))
             with contextlib.redirect_stdout(sys.stderr):
-                value = evaluate(types.SimpleNamespace(**deepcopy(setup['task'])), facts, message['state'])
+                start_cpu = time.process_time()
+                value = evaluate(task_input, facts, message['state'])
+                elapsed_cpu = time.process_time()-start_cpu
             validate_rubric_output(value)
             response = {'value': value}
+            if setup.get('profileEvaluation'):
+                response['evaluationCpuSeconds'] = elapsed_cpu
         except BaseException as error:
             response = {'error': {'type': type(error).__name__, 'message': str(error)}}
         print(_rubric_json(response), flush=True)
@@ -1132,6 +1318,7 @@ class RubricSession:
         if set(files) != set(expected) or any(hashlib.sha256(files[name].encode()).hexdigest() != value for name, value in expected.items()):
             raise ValueError('rubric frozen source digest mismatch')
         self.descriptor = {key: deepcopy(selected[key]) for key in ('sourceRef', 'sourceDigest', 'helperDigests')}
+        self.rubric_context = None
         self.state, self.last_result, self.unavailable = None, None, None
         self._pending, self._begun = None, False
         self.remaining = float(max_seconds)
@@ -1146,8 +1333,9 @@ class RubricSession:
         self._buffer, self._errors = b'', b''
         try:
             ready = self._exchange({'task': asdict(task), 'sourceRef': selected['sourceRef'], 'sourceFiles': files,
-                'arrayRoot': str(self.array_root)})
-            if ready != {'ready': True}:
+                'arrayRoot': str(self.array_root), 'profileEvaluation': True})
+            self.select_arrays = ready == {'ready':True,'selectArrays':True}
+            if not self.select_arrays and ready != {'ready': True}:
                 raise ValueError('rubric process did not initialize its pure facts protocol')
         except BaseException:
             self.close()
@@ -1159,13 +1347,15 @@ class RubricSession:
         started = time.monotonic()
         deadline = started+self.remaining
         try:
-            pending = memoryview((_rubric_json(message)+'\n').encode())
+            with measure('rubricEncode'):
+                pending = memoryview((_rubric_json(message)+'\n').encode())
             while pending or b'\n' not in self._buffer:
                 remaining = deadline-time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError('rubric scoring budget exceeded')
                 readable = [self.process.stdout, self.process.stderr]
-                reads, writes, _ = select.select(readable, [self.process.stdin] if pending else [], [], min(remaining, .1))
+                with measure('rubricPipeWait'):
+                    reads, writes, _ = select.select(readable, [self.process.stdin] if pending else [], [], min(remaining, .1))
                 if writes:
                     count = os.write(self.process.stdin.fileno(), pending)
                     if not count:
@@ -1186,7 +1376,8 @@ class RubricSession:
             line, self._buffer = self._buffer.split(b'\n', 1)
             if self._buffer:
                 raise ValueError('rubric emitted unsolicited protocol output')
-            result = json.loads(line)
+            with measure('rubricDecode'):
+                result = json.loads(line)
             if not isinstance(result, dict):
                 raise ValueError('rubric protocol result must be an object')
             if 'error' in result:
@@ -1201,7 +1392,7 @@ class RubricSession:
 
     @measure('rubricArrays')
     def _prepare_arrays(self, facts):
-        from runtime.records import array_references, read_array
+        from runtime.records import array_references, read_array, expose_array
         references = {}
         for reference in array_references(facts):
             name = reference['ref']
@@ -1221,7 +1412,7 @@ class RubricSession:
             relative = self.array_root/name
             if cached is None and not relative.exists() and not relative.is_symlink():
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.record_root/name, destination)
+                expose_array(self.record_root, self.array_root, reference)
             read_array(self.array_root, reference, _cache=entry[1])
             current[name] = entry
         for path in sorted(self.array_root.rglob('*'), key=lambda path: len(path.parts), reverse=True):
@@ -1244,8 +1435,39 @@ class RubricSession:
         if self.last_result is not None and self.last_result['terminated']:
             raise ValueError('rubric episode already terminated')
         self._pending = None
-        self._prepare_arrays(facts)
-        response = self._exchange({'phase': phase, 'facts': facts, 'state': deepcopy(self.state)})
+        message = {'phase':phase, 'facts':facts, 'state':deepcopy(self.state)}
+        if self.select_arrays:
+            from runtime.records import array_references
+            allowed = {}
+            for ref in array_references(facts):
+                if ref['ref'] in allowed and ref != allowed[ref['ref']]:
+                    raise ValueError('conflicting rubric array references')
+                allowed[ref['ref']] = ref
+            # Before invoking the selector, revoke anything no longer in the current facts.
+            for name in self._array_cache.keys()-allowed.keys():
+                within(self.array_root,name).unlink()
+                del self._array_cache[name]
+            answer = self._exchange(message)
+            requested = answer.get('requestedArrays')
+            if (set(answer) != {'requestedArrays'} or not isinstance(requested,list)
+                    or any(not isinstance(name,str) or name not in allowed for name in requested)):
+                reason = 'rubric requested an array outside the current facts'
+                self.unavailable = {'type': 'ValueError', 'message': reason}
+                self.close()
+                raise RubricUnavailable(reason)
+            try:
+                self._prepare_arrays([allowed[name] for name in dict.fromkeys(requested)])
+            except Exception as error:
+                self.unavailable = {'type': type(error).__name__, 'message': str(error)}
+                self.close()
+                raise
+            response = self._exchange({'arraysReady':True})
+        else:
+            self._prepare_arrays(facts)
+            response = self._exchange(message)
+        if 'evaluationCpuSeconds' in response:
+            from runtime.jobs import rubric_cpu_sample
+            rubric_cpu_sample(response.pop('evaluationCpuSeconds'))
         try:
             if set(response) != {'value'}:
                 raise ValueError('rubric response must contain one value')
@@ -1282,8 +1504,10 @@ class Proxy:
     """Generated code receives messages and a task copy, never the host environment."""
     def __init__(self):
         self.output = os.fdopen(os.dup(sys.stdout.fileno()), 'w', buffering=1)
+        self._observation_reply = None
 
     def request(self, action, **fields):
+        self._observation_reply = None
         print(json.dumps({'action': action, **fields}, allow_nan=False), file=self.output, flush=True)
         line = sys.stdin.readline()
         if not line:
@@ -1291,6 +1515,8 @@ class Proxy:
         reply = json.loads(line)
         if 'error' in reply:
             raise RuntimeError(reply['error'])
+        if reply.get('committedObservation') is True:
+            self._observation_reply = line
         return reply.get('result')
 
     def open(self):
@@ -1300,6 +1526,8 @@ class Proxy:
         return self.request('reset', seed=seed)
 
     def observe(self):
+        if self._observation_reply is not None:
+            return json.loads(self._observation_reply)['result']
         return self.request('observe')
 
     def step(self, action, seconds=None):
@@ -1481,7 +1709,9 @@ def run_controller(env, task, source=None, kind='expert', max_seconds=120, probe
                     request_limit = max(.1, period)
                     if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 0 < seconds <= request_limit:
                         raise ValueError(f'one actuator request requires finite positive seconds <= {request_limit:g} (control period {period:g})')
+                    first_milestone('firstActionSubmitted')
                     result = env.step(message['values'], seconds)
+                    first_milestone('firstActionCompleted')
                     actions += 1
                 elif action == 'isolation_result' and kind == 'isolation':
                     isolation = message['checks']
@@ -1498,6 +1728,8 @@ def run_controller(env, task, source=None, kind='expert', max_seconds=120, probe
                               'truncated': truncated,
                               'terminationPolicy': 'generated_rubric_at_committed_cycle'}
                 reply = {'result': result}
+                if kind == 'expert' and action in ('observe','step') and getattr(env,'recorder',None) is not None:
+                    reply['committedObservation'] = True
             except Exception as exc:
                 if action == 'step':
                     rejected += 1
@@ -1584,6 +1816,9 @@ def recompute_rubric(task, selected, directory, *, io=None, _transitions=None):
     from runtime.records import read_transitions, reset_facts, cycle_facts, _physical_digest, load_batch
     transitions = read_transitions(directory) if _transitions is None else _transitions
     rows, index, tail = transitions
+    from runtime.consumption import validate_record_rubric_context
+    validate_record_rubric_context(index)
+    rubric_context = index.get('rubricContext')
     descriptor = {key: selected[key] for key in ('sourceRef', 'sourceDigest', 'helperDigests')}
     if index.get('rubric') != descriptor:
         raise ValueError('recorded rubric differs from the frozen task source')
@@ -1597,10 +1832,10 @@ def recompute_rubric(task, selected, directory, *, io=None, _transitions=None):
     count, termination = 0, None
     unavailable = False
     try:
-        facts = reset_facts(index['initialSnapshot'])
+        facts = reset_facts(index['initialSnapshot'], rubric_context)
         initial = index['initialRubric']
-        sequence = [(facts, initial['result'], initial.get('state'), initial['scoreStatus'], initial.get('scoreError'))]
-        sequence.extend((cycle_facts(row), row['rubricResult'], row.get('rubricState'), row['scoreStatus'], row.get('scoreError')) for row in rows)
+        sequence = itertools.chain([(facts, initial['result'], initial.get('state'), initial['scoreStatus'], initial.get('scoreError'))],
+            ((cycle_facts(row, rubric_context), row['rubricResult'], row.get('rubricState'), row['scoreStatus'], row.get('scoreError')) for row in rows))
         for position, (facts, saved_result, saved_state, status, error) in enumerate(sequence):
             if termination is not None or unavailable:
                 raise ValueError('facts exist after generated termination or unavailable grading')
@@ -1726,6 +1961,55 @@ def _robot_setup_entry(request, root):
     save(root/'native-build.json', {'recordingCameras':cameras, 'robots':installed})
 
 
+def _preserves_robot_setup_io(original, installed, robot_paths):
+    if (installed['clock'] != original['clock']
+            or any(installed['ports'].get(name) != spec for name, spec in original['ports'].items())):
+        return False
+    for name, spec in original['streams'].items():
+        current = installed['streams'].get(name)
+        if current == spec:
+            continue
+        if current is None or spec['source'].get('reader') != 'contact_report':
+            return False
+        before, after = spec.get('actorPaths'), current.get('actorPaths')
+        if (not isinstance(before, list) or not isinstance(after, list)
+                or any(not isinstance(path, str) for path in after) or len(after) != len(set(after))
+                or after[:len(before)] != before or {**current, 'actorPaths':before} != spec
+                or any(not any(path == root or path.startswith(root+'/') for root in robot_paths)
+                       for path in after[len(before):])):
+            return False
+    return True
+
+
+def _view_file(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(source, target)
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EOPNOTSUPP, errno.EMLINK, errno.EPERM):
+            raise
+        shutil.copy2(source, target)
+
+
+_preflight_view = None
+
+
+def _installation_view(owner, overlay, base, hashes):
+    """Keep base/ relative USD paths ordinary inside a private, disposable runtime view."""
+    if _preflight_view is not None and _preflight_view[:2] == (overlay, base):
+        owner._installation_directory = _preflight_view[2]
+        return Path(owner._installation_directory.name)
+    owner._installation_directory = tempfile.TemporaryDirectory(prefix='sceneagent-robot-view-')
+    view = Path(owner._installation_directory.name).resolve()
+    for name in hashes:
+        relative = Path(name)
+        if relative.is_absolute() or '..' in relative.parts or relative.as_posix() != name:
+            raise ValueError('invalid frozen installation path')
+        source = within(base, Path(*relative.parts[1:])) if relative.parts[0] == 'base' else within(overlay, name)
+        _view_file(source, view/relative)
+    return view
+
+
 def robot_environment(root, project, directory, manifest, world, payload, *, write=False):
     """Resolve one base plus its immutable robot installation; no global latest setup."""
     setup, reference = payload.get('robotSetup'), payload.get('robotSetupRef')
@@ -1769,17 +2053,17 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
         try:
             for name in sorted(base_names):
                 source = within(directory, name);target = within(temporary/'base', name)
-                target.parent.mkdir(parents=True, exist_ok=True);shutil.copy2(source, target)
+                _view_file(source, target)
             for name in manifest['sourceDigests']:
                 target = within(temporary, name);target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(within(directory, name), target)
             resources = {ref:'base/'+entry for ref, entry in manifest.get('resources', {}).items()}
-            added = freeze_resources(root, setup['resourceRefs'], temporary)
-            for ref, entry in added.items():
+            for ref in setup['resourceRefs']:
                 if ref in resources:
                     _, bundle = resolve_resource({'resourceRef':ref}, {ref:str(directory/manifest['resources'][ref])})
-                    if digest(bundle/'report.json') != reports[ref]:raise ValueError('robot resource would replace a different frozen resource')
-                else:resources[ref] = entry
+                    if digest(bundle/'report.json') != reports[ref]:
+                        raise ValueError('robot resource would replace a different frozen resource')
+            resources.update(freeze_resources(root, [ref for ref in setup['resourceRefs'] if ref not in resources], temporary))
             inputs = temporary/'install-inputs';inputs.mkdir()
             for name, source in setup['sourceFiles'].items():
                 target = within(inputs, name);target.parent.mkdir(parents=True, exist_ok=True);target.write_text(source)
@@ -1789,7 +2073,9 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
                 'recordingCameras':manifest['compiled'].get('recordingCameras', {})}
             progress('robot_installation', '正在按冻结配置安装机器人', revision=manifest['revision'])
             with (temporary/'installation.log').open('wb') as log:
-                completed = subprocess.run(native_build_command(inputs, temporary, root, Path(payload.get('legacyRoot','')).resolve()),
+                command = native_build_command(inputs, temporary, root, Path(payload.get('legacyRoot','')).resolve())
+                command = [*command[:-3], '--ro-bind', str(temporary/'base'), '/output/base', *command[-3:]]
+                completed = subprocess.run(command,
                     input=json.dumps(request).encode(), stdout=log, stderr=subprocess.STDOUT, close_fds=True)
             failure = temporary/'installation-failure.json'
             if failure.is_file():
@@ -1806,8 +2092,14 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
             installed_world = World.restore(json.loads((temporary/'scene.json').read_text()))
             authored = json.loads((temporary/'native-build.json').read_text())
             compiler = isolated_native_compile if audit.get('mdl') else compile_native_world
-            compiled = compiler(installed_world, temporary, installed_world.io,
+            io = deepcopy(installed_world.io)
+            for name, spec in manifest['io']['streams'].items():
+                if spec['source'].get('reader') == 'contact_report':
+                    io['streams'][name]['actorPaths'] = deepcopy(spec['actorPaths'])
+            compiled = compiler(installed_world, temporary, io,
                 recording_cameras=authored['recordingCameras'], camera=manifest.get('camera'))
+            if manifest.get('capabilities', {}).get('rubricRuntimeContext') is True:
+                compiled['robots'] = [*deepcopy(manifest['compiled'].get('robots', [])), *deepcopy(authored['robots'])]
             compiled['nativeStageAudit'] = 'native-stage-audit.json'
             frozen_names = {'scene-source.usda','scene.json','tasks.json','native-stage-audit.json'}
             source_names = set(manifest['sourceDigests'])
@@ -1817,18 +2109,19 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
                 'tasks':json.loads((temporary/'tasks.json').read_text()),
                 'assets':{name:value for name,value in hashes.items() if name not in frozen_names|source_names},
                 'frozenArtifactDigests':{name:hashes[name] for name in frozen_names}, 'sourceDigests':deepcopy(manifest['sourceDigests'])}
-            descriptor = {'schema':'sceneagent-robot-setup-v1', 'projectId':manifest['projectId'],
+            descriptor = {'schema':'sceneagent-robot-setup-v2', 'projectId':manifest['projectId'],
                 'inputs':expected, 'environment':environment}
             descriptor['diagnostics'] = {name:digest(temporary/name) for name in NATIVE_DIAGNOSTICS.values()
                                          if (temporary/name).is_file()}
             save(temporary/'manifest.json', descriptor)
+            shutil.rmtree(temporary/'base')  # Already pinned by baseManifestSha256.
             temporary.rename(path.parent)
         except BaseException:
             # Failed installs stay under their unique diagnostic directory, never the reusable identity.
             raise
     descriptor = json.loads(path.read_text())
     inputs = descriptor.get('inputs', {})
-    if (descriptor.get('schema') != 'sceneagent-robot-setup-v1' or descriptor.get('projectId') != manifest['projectId']
+    if (descriptor.get('schema') not in ('sceneagent-robot-setup-v1','sceneagent-robot-setup-v2') or descriptor.get('projectId') != manifest['projectId']
             or inputs.get('baseManifestRef') != manifest['artifacts']['manifest'] or inputs.get('baseManifestSha256') != base_hash
             or inputs.get('baseRevision') != manifest['revision'] or inputs.get('runtime') != manifest['runtime']
             or revision_key(**inputs) != path.parent.name or expected is not None and inputs != expected):
@@ -1860,26 +2153,39 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
     for name, source in setup['sourceFiles'].items():
         if within(path.parent/'profiles', name).read_text() != source:raise ValueError('frozen robot profile bytes changed')
     overlay = descriptor['environment']
+    installed_world = World.restore(json.loads((path.parent/'scene.json').read_text()))
+    robot_paths = [installed_world.nodes.get(row['id'], {}).get('primPath') for row in setup['robots']]
     if (set(overlay) != {'compiled','io','resources','tasks','assets','frozenArtifactDigests','sourceDigests'}
             or overlay['sourceDigests'] != manifest['sourceDigests']
-            or overlay['io']['clock'] != manifest['io']['clock']
-            or any(overlay['io'][kind].get(name) != spec for kind in ('ports','streams')
-                   for name, spec in manifest['io'][kind].items())):
+            or any(not isinstance(path, str) for path in robot_paths)
+            or not _preserves_robot_setup_io(manifest['io'], overlay['io'], robot_paths)):
         raise ValueError('robot installation changed a protected environment source or interface')
     effective = {**deepcopy(manifest), **deepcopy(overlay)}
     if effective['tasks'] != robot_setup_tasks(manifest['tasks'], setup.get('recording', {})):
         raise ValueError('robot installation changed frozen task semantics or recording')
-    required = {path, base_path, *verify_inputs(effective, runtime_key(), path.parent)}
+    base_hashes = {**manifest['assets'], **manifest.get('frozenArtifactDigests', {}), **manifest['sourceDigests']}
+    compact = descriptor['schema'] == 'sceneagent-robot-setup-v2'
+    view = path.parent
+    if compact:
+        hashes = {**overlay['assets'], **overlay['frozenArtifactDigests'], **overlay['sourceDigests']}
+        if {name[5:]:h for name,h in hashes.items() if name.startswith('base/')} != base_hashes:
+            raise ValueError('installation base differs from its frozen revision')
+        view = _installation_view(installed_world, path.parent, directory, hashes)
+    verified = verify_inputs(effective, runtime_key(), view)
+    required = {path, base_path}
+    for file in verified:
+        name = file.relative_to(view)
+        required.add(within(directory, Path(*name.parts[1:])) if compact and name.parts[0]=='base' else within(path.parent, name))
     for name, checksum in descriptor.get('diagnostics', {}).items():
         if name not in NATIVE_DIAGNOSTICS.values() or digest(within(path.parent, name)) != checksum:
             raise ValueError('robot installation diagnostic log changed')
         required.add(within(path.parent, name))
-    for name in set(manifest['assets']) | set(manifest.get('frozenArtifactDigests', {})) | set(manifest['sourceDigests']):
-        if digest(within(path.parent/'base', name)) != digest(within(directory, name)):
+    for name in base_hashes:
+        frozen_file = within(directory, name) if compact else within(path.parent/'base', name)
+        if digest(frozen_file) != base_hashes[name] or (not compact and digest(within(directory, name)) != base_hashes[name]):
             raise ValueError('robot installation base copy differs from the frozen original')
-        required.add(within(path.parent/'base', name))
+        required.add(frozen_file)
     effective['_robotSetup'] = {'robotSetupRef':reference, 'robotSetupSha256':digest(path)}
-    installed_world = World.restore(json.loads((path.parent/'scene.json').read_text()))
     original = json.loads((directory/'scene.json').read_text())
     combined = installed_world.snapshot()
     for node in original['nodes']:
@@ -1891,7 +2197,7 @@ def robot_environment(root, project, directory, manifest, world, payload, *, wri
     if (set(installed_world.nodes) != {node['id'] for node in original['nodes']} | added
             or any(combined.get(key) != original.get(key) for key in original if key not in ('nodes','io'))):
         raise ValueError('robot installation changed original scene semantics')
-    return path.parent, effective, installed_world, required
+    return view, effective, installed_world, required
 
 
 def behavior_sources(behavior):
@@ -1911,12 +2217,16 @@ def behavior_snapshot(root, project, selected, *, write=False):
     path = directory/'manifest.json'
     expected = {'schema':'sceneagent-behavior-v1', **descriptor}
     if write and not path.exists():
-        directory.mkdir(parents=True, exist_ok=True)
-        for name, source in selected['sourceFiles'].items():
-            target = within(directory, name)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(source)
-        save(path, expected)
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        with (directory.parent/'.publication.lock').open('a+b') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            if not path.is_file():
+                directory.mkdir(exist_ok=True)
+                for name, source in selected['sourceFiles'].items():
+                    target = within(directory,name)
+                    target.parent.mkdir(parents=True,exist_ok=True)
+                    target.write_text(source)
+                save(path,expected)
     if json.loads(path.read_text()) != expected:
         raise ValueError('behavior descriptor differs from its immutable source lock')
     for name, source in selected['sourceFiles'].items():
@@ -1982,7 +2292,7 @@ def episode_budgets(payload, task=None):
 
 
 def _episode(root, project, directory, manifest, world, task, selected, kind, payload, *, output_parent=None, case=None, interface_probes=None):
-    from runtime.records import read_transitions, execution_counts
+    from runtime.records import committed_counts
     limits = episode_budgets(payload, task)
     files = frozen_sources(directory, manifest)
     grade_source = rubric_sources(task, files, manifest['sourceDigests'])
@@ -2001,6 +2311,13 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
         'controllerKind': kind, 'controllerSource': selected['sourceRef'], 'controllerDigest': selected['sourceDigest'],
         'controllerHelperDigests': selected['helperDigests'], 'rubric': {key: grade_source[key] for key in ('sourceRef', 'sourceDigest', 'helperDigests')},
         'status': 'running', 'demonstrationEligible': False}
+    options = {}
+    if 'pngCompressionLevel' in payload:
+        level = payload['pngCompressionLevel']
+        if type(level) is not int or not 0 <= level <= 9:
+            raise ValueError('invalid PNG compression level')
+        options['png_compression_level'] = level
+        receipt['pngCompressionLevel'] = level
     if manifest.get('_robotSetup'):
         receipt.update(manifest['_robotSetup'])
     if kind == 'expert' and 'behavior' in payload:
@@ -2014,8 +2331,17 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
     session, env, control, error, close_error = None, None, None, None, None
     outcome = 'completed'
     try:
+        # Catch static controller errors before the first camera render, without importing policy code.
+        for name, source in selected['sourceFiles'].items():
+            if not name.endswith('.py'):
+                continue
+            try:
+                compile(source, name, 'exec', dont_inherit=True)
+            except SyntaxError as error:
+                error.execution_status = 'policy_error'
+                raise
         session = RubricSession(task, grade_source, max_seconds=limits['rubricSeconds'], record_root=output)
-        env = load_environment(directory, manifest, world, output, task, episode_id=episode_id, rubric_session=session)
+        env = load_environment(directory, manifest, world, output, task, episode_id=episode_id, rubric_session=session, **options)
         receipt.update(initialState=deepcopy(env.recorder.index['initialSnapshot']['truth']))
         receipt['nativeInitialTargets'] = deepcopy(env.active_targets)
         if interface_probes is not None:
@@ -2066,9 +2392,8 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
                 'executionKind': receipt['executionKind'], 'workerTimeoutSeconds': receipt['workerTimeoutSeconds'],
                 **({'behaviorRef': receipt['behaviorRef']} if 'behaviorRef' in receipt else {}),
                 **({**manifest['_robotSetup'], 'recording':deepcopy(task.recording)} if manifest.get('_robotSetup') else {})}
-    with measure('verifyRecords'):
-        transitions = read_transitions(output)
-    rows, index, tail = transitions
+    with measure('committedSummary'):
+        index, tail, summary = env.recorder.close_summary()
     failure = getattr(env, '_failed', None)
     unknown = bool(failure and failure.get('countStatus') != 'known')
     if unknown:
@@ -2079,9 +2404,9 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
         outcome = 'environment_error'
     else:
         actual_steps = failure['totalExecutedPhysicalSteps'] if failure else env.steps
-        counts = execution_counts(output, actual_steps, _transitions=transitions)
+        counts = committed_counts(index, tail, actual_steps)
         counts['executionCountKnown'] = True
-    unavailable = index['initialRubric']['scoreStatus'] == 'unavailable' or any(row['scoreStatus'] == 'unavailable' for row in rows)
+    unavailable = index['initialRubric']['scoreStatus'] == 'unavailable' or summary.unavailable
     if unavailable:
         outcome = 'score_unavailable'
     elif counts['uncommittedPhysicalSteps'] or counts['uncommittedRecordTail']:
@@ -2090,16 +2415,11 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
         outcome = 'truncated'
     if failure or getattr(getattr(env, 'recorder', None), 'failed', False):
         outcome = 'environment_error'
-    from runtime.records import project_annotations
-    task_metadata = {key: deepcopy(asdict(task)[key]) for key in ('id', 'instruction', 'bindings', 'measurements')}
-    try:
-        annotations = project_annotations(rows, task_metadata, receipt['rubric'])
-    except (ValueError, TypeError) as exc:
-        annotations = []
+    if summary.annotation_error is not None:
         outcome = 'environment_error'
-        error = error or {'type': type(exc).__name__, 'message': 'annotation export failed: '+str(exc)}
+        error = error or summary.annotation_error
     save(output/'annotations.json', {'schema': 'sceneagent-generated-annotations-v1', 'taskId': task.id,
-        'rubric': receipt['rubric'], 'bindings': task.bindings, 'annotations': annotations})
+        'rubric': receipt['rubric'], 'bindings': task.bindings, 'annotations': summary.annotations})
     receipt['media'] = media_summary(receipt, env.frames)
     committed = deepcopy(index['lastResult'])
     final_available = outcome not in ('environment_error', 'score_unavailable')
@@ -2110,7 +2430,7 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
         'scoreStatus': 'available' if final_available else 'unavailable',
         'committedScoreStatus': 'unavailable' if unavailable else 'available',
         'resultScope': 'actual_committed_execution' if final_available else 'diagnostic_prefix_only',
-        'scoreError': next((row['scoreError'] for row in reversed(rows) if row['scoreStatus'] == 'unavailable'), index['initialRubric'].get('scoreError')),
+        'scoreError': summary.score_error if summary.unavailable else index['initialRubric'].get('scoreError'),
         'executionStatus': outcome, 'error': error, 'closeError': close_error, 'episode': episode_id, 'revision': manifest['revision'],
         'rubric': receipt['rubric'], 'control': control, 'seconds': env.time,
         'workerTimeoutSeconds': receipt['workerTimeoutSeconds'], **counts}
@@ -2125,7 +2445,7 @@ def _episode(root, project, directory, manifest, world, task, selected, kind, pa
         'revision': manifest['revision'], 'io': deepcopy(manifest['io']), 'task': asdict(task),
         **deepcopy(manifest.get('_robotSetup', {})),
         'initialState': deepcopy(index['initialSnapshot']['truth']), 'frames': env.frames,
-        'events': [event for row in rows for event in row['events']],
+        'events': summary.events,
         'recording': task.recording, 'media': receipt['media'], 'cameraFailures': receipt['cameraFailures'],
         'controlRecords': artifacts['transitions']})
     save(output/'report.json', report)
@@ -2231,7 +2551,18 @@ def inspect_project(payload, root):
     capabilities = {**manifest.get('capabilities', {}), **robot_capabilities(manifest.get('io'), current_runtime)}
     world = World.restore(json.loads((directory / 'scene.json').read_text()))
     scope = payload.get('nodeId') or payload.get('nodeScope')
-    return {**manifest, 'manifest': manifest, 'worldContext': world.context(scope),
+    if payload.get('summaryOnly') is True:
+        fields = ('schema','engine','physics','status','projectId','projectName','revision','seed','episodeLimits',
+                  'runtime','sourceDigests','tasks','nodes','validation','camera','coordinateSpec','runtimeSnapshotRef',
+                  'runtimeExecution','rendering','physicsSpec','terminationMode','artifacts','limitations','io')
+        content = {key:manifest[key] for key in fields if key in manifest}
+        bindings = manifest.get('compiled', {}).get('bindings')
+        if bindings is not None:
+            content['compiled'] = {'bindings': {k:v for k,v in bindings.items()
+                                                if k not in ('nativeMeshLinkRelative','nativeMeshLocalBounds')}}
+    else:
+        content = {**manifest, 'manifest': manifest}
+    return {**content, 'worldContext': world.context(scope),
             'treeReport': world.validate(), 'nodes': len(world.nodes), 'tasks': manifest['tasks'],
             'built': True, 'runtimeCompatible': manifest['runtime'] == current_runtime,
             'capabilities': capabilities}
@@ -2565,8 +2896,7 @@ def _verify_media(directory, manifest, trajectory, *, root, world=None, task=Non
         if frame.get('path') != expected_path:
             raise ValueError('camera pixel path differs from its view and frame identity')
         path = within(directory, expected_path)
-        if digest(path) != frame.get('sha256') or imageio.imread(path).shape != (height, width, 3):
-            raise ValueError('episode camera frame pixels or digest mismatch')
+        verify_png(path, frame.get('sha256'), (height,width,3))
         files.add(path)
         frame_index[position] = frame
         view_frames.append(frame)
@@ -2654,10 +2984,10 @@ def media_summary(manifest, frames):
     return {'primaryCameraId': recording['primaryCameraId'], 'cameras': cameras}
 
 
-def verify_episode(root, directory, build_directory, build, world, *, selected=None):
+def verify_episode(root, directory, build_directory, build, world, *, selected=None, with_transitions=False):
     """Parent-readable source/facts checks; never trust a saved grading state."""
     root, directory = Path(root).resolve(), Path(directory).resolve()
-    from runtime.records import read_transitions, execution_counts, array_references, read_array, _plain_file_identity
+    from runtime.records import read_transitions, execution_counts, array_references, read_array, array_location, _plain_file_identity
     manifest = json.loads((directory/'manifest.json').read_text())
     validate_protocol(manifest, 'sceneagent-episode-v6')
     setup_required = set()
@@ -2714,7 +3044,7 @@ def verify_episode(root, directory, build_directory, build, world, *, selected=N
         required.update(directory.glob('frames/**/*.png'))
         required.update(directory.glob('videos/*.mp4'))
         required.update(directory.glob('arrays/*.npy'))  # Diagnostic constructor output, never a committed sample.
-        return report, required
+        return (report, required, None) if with_transitions else (report, required)
     required.update(directory/name for name in ('records.json', 'transitions.jsonl', 'trajectory.json'))
     witnesses, references = {}, {}
     with measure('verifyRecords'):
@@ -2737,10 +3067,14 @@ def verify_episode(root, directory, build_directory, build, world, *, selected=N
             if references[name] != reference:
                 raise ValueError('conflicting array reference for one path')
             return
-        path, identity = _plain_file_identity(directory, name)
+        path, identity, span = array_location(directory, reference)
         read_array(directory, reference)
         references[name] = deepcopy(reference)
-        witnesses[name] = (identity, reference['sha256'])
+        file_name = path.relative_to(directory).as_posix()
+        if file_name not in witnesses:
+            witnesses[file_name] = (identity, digest(path) if span else reference['sha256'])
+        elif witnesses[file_name][0] != identity:
+            raise ValueError('array block changed during verification')
         required.add(path)
 
     for facts in (index['initialSnapshot'], *(row['facts'] for row in rows)):
@@ -2828,10 +3162,10 @@ def verify_episode(root, directory, build_directory, build, world, *, selected=N
             path, before = _plain_file_identity(directory, name)
             if before != identity or digest(path) != expected or _plain_file_identity(directory, name)[1] != identity:
                 raise ValueError('episode file identity or digest changed during verification: '+name)
-    return report, required
+    return (report, required, transitions) if with_transitions else (report, required)
 
 
-def validation_cases(root, project, build_directory, manifest, world, episode_ids, *, required=None):
+def validation_cases(root, project, build_directory, manifest, world, episode_ids, *, required=None, interface_sources=None):
     if not isinstance(episode_ids, list) or len(episode_ids) != len(set(episode_ids)):
         raise ValueError('validation episode IDs must be a unique list')
     files = frozen_sources(build_directory, manifest)
@@ -2849,7 +3183,19 @@ def validation_cases(root, project, build_directory, manifest, world, episode_id
         if case is None or episode.get('expected') != case['expected'] or episode.get('requirementRefs') != case['requirementRefs']:
             raise ValueError('verification case differs from the frozen generated declaration')
         selected = evaluation_sources(task, files, manifest['sourceDigests'])[case['id']]
-        report, checked = verify_episode(root, directory, build_directory, manifest, world, selected=selected)
+        identity = (manifest['revision'], task.id)
+        if interface_sources is not None and identity not in interface_sources:
+            report, checked, transitions = verify_episode(root, directory, build_directory, manifest, world,
+                selected=selected, with_transitions=True)
+            if (transitions is not None and transitions[0] and not transitions[2]
+                    and report['executionStatus'] in ('completed','truncated') and report['scoreStatus'] == 'available'):
+                rows, index, _ = transitions
+                source = {'taskId':task.id,'episodeId':id,'revision':manifest['revision'],'caseId':case['id'],
+                          'controlCycles':len(rows),'physicalSteps':index['physicalSteps']}
+                first = rows[0]
+                interface_sources[identity] = source, {'transitions':[{k:first[k] for k in ('executedAction','factsDigest')}]}
+        else:
+            report, checked = verify_episode(root, directory, build_directory, manifest, world, selected=selected)
         if required is not None:
             required.update(checked)
         key = (task.id, case['id'])
@@ -2929,9 +3275,10 @@ def _behavior_data(root, project, directory, manifest, world, selection):
         expert, behavior_files = recorded_behavior(root, project, episode)
     else:
         expert, behavior_files = expert_sources(task, frozen_sources(directory, manifest), manifest['sourceDigests']), set()
-    report, required = verify_episode(root, output, directory, manifest, world, selected=expert)
+    report, required, checked = verify_episode(root, output, directory, manifest, world, selected=expert, with_transitions=True)
+    if checked is None:raise ValueError("episode has no verified control records")
     required.update(behavior_files | setup_files)
-    batch = load_batch(output, manifest['io'])
+    batch = load_batch(output, manifest['io'], _transitions=checked)
     if (not has_control_ports(manifest['io']) or report['executionStatus'] not in ('completed', 'truncated')
             or report['scoreStatus'] != 'available' or batch['uncommittedTail'] or batch['physicalSteps'] <= 0):
         raise ValueError('consumer requires complete actual expert control data with available scoring')
@@ -2974,7 +3321,6 @@ def _interface_source(action, io):
 
 
 def _interface_evidence(root, directory, manifest, world, output, source, batch, episode_ref, *, revision_scope=False):
-    from runtime.records import read_transitions
     from runtime.robot import native_values
     location = output/'interfaces'
     if revision_scope:
@@ -3004,9 +3350,10 @@ def _interface_evidence(root, directory, manifest, world, output, source, batch,
         native_files.update((result_path, log_path))
         native_worker = {'resultRef':str(result_path.relative_to(root)), 'resultSha256':digest(result_path),
                          'logRef':str(log_path.relative_to(root)), 'logSha256':digest(log_path)}
-    report, required = verify_episode(root, probe.parent, directory, manifest, world, selected=expected)
+    report, required, transitions = verify_episode(root, probe.parent, directory, manifest, world, selected=expected, with_transitions=True)
     required.update(native_files)
-    rows, index, tail = read_transitions(probe.parent)
+    if transitions is None:raise ValueError('interface probe lacks committed records')
+    rows, index, tail = transitions
     if report['executionStatus'] not in ('completed', 'truncated') or report['scoreStatus'] != 'available' or tail:
         raise ValueError('interface probe has unavailable execution, recording or scoring')
     initialized = episode.get('nativeInitialTargets')
@@ -3099,33 +3446,6 @@ def _consumption_scope(payload):
                 or any(not isinstance(id, str) for id in ref['taskIds']) or len(set(ref['taskIds'])) != len(ref['taskIds'])):
             raise ValueError('environment task selection must be nonempty and unique')
     return outputs, refs
-
-
-def _case_interface_source(root, project, directory, manifest, world, task_id, ids, *, required):
-    from runtime.records import read_transitions, load_batch
-    task = next(Task(**row) for row in manifest['tasks'] if row['id'] == task_id)
-    files = frozen_sources(directory, manifest)
-    for id in ids:
-        output = project/'episodes'/valid_id(id)
-        episode = json.loads((output/'manifest.json').read_text())
-        if episode['revision'] != manifest['revision'] or episode['taskId'] != task_id:
-            continue
-        case = next((case for case in task.evaluation['cases'] if case['id'] == episode.get('caseId')), None)
-        if (case is None or episode.get('controllerKind') != 'case' or episode.get('purpose') != 'verification'
-                or episode.get('expected') != case['expected'] or episode.get('requirementRefs') != case['requirementRefs']):
-            raise ValueError('interface source is not an actual frozen generated verification case')
-        selected = evaluation_sources(task, files, manifest['sourceDigests'])[case['id']]
-        validate_publication(episode, root)
-        report, checked = verify_episode(root, output, directory, manifest, world, selected=selected)
-        required.update(checked)
-        transitions = read_transitions(output)
-        if (report['executionStatus'] not in ('completed','truncated') or report['scoreStatus'] != 'available'
-                or not transitions[0] or transitions[2]):
-            continue
-        batch = load_batch(output, manifest['io'], _transitions=transitions)
-        return {'taskId':task_id, 'episodeId':id, 'revision':manifest['revision'], 'caseId':case['id'],
-                'controlCycles':batch['controlCycles'], 'physicalSteps':batch['physicalSteps']}, batch
-    raise ValueError('environment interface requires a verified same-revision/task case with actual executed steps')
 
 
 def _environment_uses_mdl(directory, manifest):
@@ -3257,7 +3577,7 @@ def native_interface_entry(result_path):
     sys.exit(code)
 
 
-def _consume_scoped(payload, root, result=None):
+def _consume_scoped(payload, root, result=None, *, seal_files=None):
     """Derive selected products from their own frozen revisions, for writing or parent verification."""
     outputs, refs = _consumption_scope(payload)
     project = root/'projects'/valid_id(payload['projectId'])
@@ -3300,12 +3620,12 @@ def _consume_scoped(payload, root, result=None):
     validation, originals = [], {}
     if 'evaluation' in outputs:
         for revision, (source, build, world, selected) in environments.items():
-            rows = validation_cases(root, project, source, build, world, grouped[revision], required=required)
+            rows = validation_cases(root, project, source, build, world, grouped[revision], required=required, interface_sources=originals)
             if not rows or not all(row['passed'] for row in rows):
                 raise ValueError('environment lacks applicable generated validation cases matching frozen expectations')
             validation.extend({**row, 'revision':revision} for row in rows)
-            for id in selected:
-                originals[(revision,id)] = _case_interface_source(root,project,source,build,world,id,grouped[revision],required=required)
+            if any((revision,id) not in originals for id in selected):
+                raise ValueError('environment interface requires a verified same-revision/task case with actual executed steps')
     if result is None:
         directory.mkdir(parents=True, exist_ok=False)
     else:
@@ -3367,6 +3687,8 @@ def _consume_scoped(payload, root, result=None):
     required.add(directory/'report.json')
     if result is None:
         save(directory/'report.json',report)
+        if seal_files is not None:
+            seal_files.update(required)
         return {**report,'artifactRef':str((directory/'report.json').relative_to(root))}
     if not _same_json(report,{key:value for key,value in result.items() if key != 'artifactRef'}):
         raise ValueError('consumer selected products differ from their independently verified evidence')
@@ -3374,14 +3696,14 @@ def _consume_scoped(payload, root, result=None):
 
 
 @measure('consume')
-def consume_internal(payload, root):
+def consume_internal(payload, root, *, seal_files=None):
     from runtime import consumption
     if consumption.needs_dispatch(payload, root):
-        return consumption.consume(payload, root)
+        return consumption.consume(payload, root, seal_files=seal_files)
     if ('requiredOutputs' in payload or 'environmentRefs' in payload
             or any(json.loads((root/'projects'/payload['projectId']/'episodes'/row['episodeId']/'manifest.json').read_text()).get('robotSetupRef')
                    for row in _consume_selection(payload))):
-        return _consume_scoped(payload, root)
+        return _consume_scoped(payload, root, seal_files=seal_files)
     selections = _consume_selection(payload)
     project, directory, manifest, world = frozen(root, payload)
     validation = validation_cases(root, project, directory, manifest, world, payload.get('validationEpisodes', []))
@@ -3556,6 +3878,22 @@ def required_files(payload, result):
         world = World.restore(json.loads((directory/'scene.json').read_text()))
         if not world.native or not result['tasks']:
             raise ValueError('build requires native semantics and generated tasks')
+        origin = result.get('bindingOriginRevision')
+        if origin and origin != result['revision']:
+            prior_path = project/'revisions'/valid_id(origin)/'manifest.json'
+            prior = json.loads(prior_path.read_bytes())
+            validate_publication(prior,root)
+            resource_hashes = {k:v for k,v in result['assets'].items() if k.startswith('dependencies/resources/')}
+            key = binding_input_digest(json.loads((directory/'native-stage-audit.json').read_bytes()), world.snapshot(),
+                world.io, json.loads((directory/'native-build.json').read_bytes()), resource_hashes,
+                result['seed'],result['runtime'],result['bindingDevice'],result['bindingDriver'])
+            if (not key or key != result['bindingInputDigest'] or key != prior.get('bindingInputDigest')
+                    or prior['projectId'] != project.name or prior['revision'] != origin
+                    or prior['artifacts']['manifest'] != str(prior_path.relative_to(root))
+                    or prior.get('bindingOriginRevision') != origin or result['bindingDevice'] != payload['device']['uuid']
+                    or {k:v for k,v in prior['compiled'].items() if k != 'rendering'} !=
+                       {k:v for k,v in result['compiled'].items() if k != 'rendering'}):
+                raise ValueError('reused native binding does not match its published origin')
         for definition in result['tasks']:
             task = Task(**definition)
             task.bind(world)
@@ -3622,6 +3960,8 @@ def required_files(payload, result):
                         raise ValueError('episode behavior reference differs from the requested source')
             report, checked = verify_episode(root, episode_directory, build_directory, build, world, selected=selected)
             episode = json.loads((episode_directory/'manifest.json').read_text())
+            if episode.get('pngCompressionLevel') != payload.get('pngCompressionLevel'):
+                raise ValueError('recorded PNG compression differs from request')
             if episode.get('behaviorRef') != row.get('behaviorRef'):
                 raise ValueError('episode behavior reference differs from its receipt')
             expected_setup = build.get('_robotSetup', {})
@@ -3784,6 +4124,26 @@ def required_files(payload, result):
     raise ValueError('operation has no supervised artifact contract')
 
 
+def _publish_latest_episode(root, project, payload, row):
+    latest = project/'latest_episode.json'
+    with (project/'.latest-episode.lock').open('a+b') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        order = payload.get('hostSubmissionIndex')
+        if type(order) is int and latest.is_file():
+            previous = json.loads(latest.read_bytes())
+            if previous.get('episode'):
+                record = project/'episodes'/valid_id(previous['episode'])/'manifest.json'
+                owner = json.loads(record.read_bytes()).get('publicationJobId') if record.is_file() else None
+                request = root/'jobs'/valid_id(owner)/'request.json' if owner else None
+                if request and request.is_file():
+                    envelope = json.loads(request.read_bytes())['payload']
+                    previous_order = envelope.get('task',{}).get('hostSubmissionIndex')
+                    if (envelope.get('generationId') == payload.get('generationId')
+                            and type(previous_order) is int and previous_order > order):
+                        return
+        save(latest,row)
+
+
 def finalize(payload, result):
     root = Path(payload['root']).resolve()
     project = root / 'projects' / valid_id(payload['projectId']) if payload.get('projectId') else None
@@ -3825,7 +4185,7 @@ def finalize(payload, result):
         result['publicationArtifactDigests'] = published
         result['demonstrationEligible'] = result['episodes'][0]['demonstrationEligible']
         if payload['operation'] == 'rollout':
-            save(project / 'latest_episode.json', result['episodes'][-1])
+            _publish_latest_episode(root,project,payload,result['episodes'][-1])
         else:
             save(project/'evaluations'/valid_id(result['evaluationId'])/'report.json', result)
     return result
@@ -3840,13 +4200,16 @@ def material_preflight(payload):
     revision = payload.get('revision') or json.loads((project/'latest.json').read_text())['revision']
     directory = within(project/'revisions', revision)
     manifest = json.loads((directory/'manifest.json').read_text())
+    base_directory = directory
+    descriptor = None
     if payload.get('robotSetupRef'):
         path = within(root, payload['robotSetupRef'])
         if path.parent.parent != project/'robot-setups' or path.name != 'manifest.json':
             raise ValueError('MDL installation preflight leaves this project')
         if payload.get('robotSetupSha256') and digest(path) != payload['robotSetupSha256']:
             raise ValueError('MDL installation manifest changed')
-        manifest = json.loads(path.read_text())['environment']
+        descriptor = json.loads(path.read_text())
+        manifest = descriptor['environment']
         directory = path.parent
     name = manifest['compiled']['nativeStageAudit']
     path = within(directory, name)
@@ -3854,6 +4217,19 @@ def material_preflight(payload):
         raise ValueError('MDL native audit is not frozen before SDK startup')
     audit = json.loads(path.read_text())
     if audit.get('mdl') is not None:
+        if descriptor and descriptor['schema'] == 'sceneagent-robot-setup-v2':
+            global _preflight_view
+            from types import SimpleNamespace
+            inputs = descriptor['inputs']
+            validate_publication({'projectId':project.name, 'revision':revision,
+                'publicationJobId':inputs['installationJobId'], 'artifacts':{'manifest':payload['robotSetupRef']}}, root)
+            if digest(base_directory/'manifest.json') != inputs['baseManifestSha256']:
+                raise ValueError('preflight base manifest changed')
+            owner = SimpleNamespace()
+            overlay = directory
+            directory = _installation_view(owner, overlay, base_directory,
+                {**manifest['assets'], **manifest['frozenArtifactDigests'], **manifest['sourceDigests']})
+            _preflight_view = (overlay, base_directory, owner._installation_directory)
         locked = {**manifest['assets'], **manifest['frozenArtifactDigests']}
         for relative, checksum in audit['files'].items():
             if locked.get(relative) != checksum or digest(within(directory, relative)) != checksum:
@@ -3863,7 +4239,7 @@ def material_preflight(payload):
 
 
 def kit_entry(directory):
-    global JOB_DIRECTORY
+    global JOB_DIRECTORY, _preflight_view
     from runtime.jobs import write_candidate, _token, performance_context
     parent = json.loads((directory / 'worker-parent.json').read_text())
     if sys.platform == 'linux':
@@ -3879,24 +4255,39 @@ def kit_entry(directory):
     with performance_context(directory, payload):
         code = 7
         try:
-            from runtime.consumption import needs_dispatch
+            from runtime.consumption import cpu_only_demonstrations, needs_dispatch
             if ((payload['operation'] in ('rollout', 'consume', 'evaluate') or (payload['operation'] == 'observe' and not payload.get('episode')))
-                    and not payload.get('robotSetup') and not needs_dispatch(payload, Path(payload.get('root', '.')).resolve())
+                    and not payload.get('robotSetup') and not cpu_only_demonstrations(payload, Path(payload.get('root', '.')).resolve())
+                    and not needs_dispatch(payload, Path(payload.get('root', '.')).resolve())
                     and not consume_uses_mdl(payload)):
                 flush_performance('sdk_initialization')
                 material_preflight(payload)
                 simulation._ensure_app()
             flush_performance('run')
-            result = run(payload, child=True)
+            files = set()
+            result = (run(payload, child=True, consume_files=files) if payload['operation'] == 'consume'
+                      else run(payload, child=True))
             flush_performance('finish', result)
             termination = simulation.finish()
             flush_performance('required_files', result)
-            with measure('requiredFiles'):
-                files = required_files(payload, result)
+            rollout_seal = payload['operation'] == 'rollout'
+            if rollout_seal:
+                from runtime.jobs import rollout_output_files
+                files = rollout_output_files(Path(payload['root']).resolve(), payload, result)
+            elif not files:
+                with measure('requiredFiles'):
+                    files = required_files(payload, result)
+            if payload['operation'] == 'consume':
+                from runtime.cache_maintenance import register_interface_caches
+                try:
+                    register_interface_caches(directory,result)
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    print('interface cache registration skipped: '+str(error),file=sys.stderr)
             flush_performance('candidate_write', result)
             with measure('candidateWrite'):
                 write_candidate(directory, payload, result, files,
-                                {'records': True, 'images': True, 'encoder': True, 'replicator': True}, termination)
+                                {'records': True, 'images': True, 'encoder': True, 'replicator': True}, termination,
+                                **({'rollout_seal': True} if rollout_seal else {}))
             code = 0
             flush_performance('business_complete', result)
         except BaseException as exc:
@@ -3911,6 +4302,9 @@ def kit_entry(directory):
                     pass
             flush_performance('business_failed')
         finally:
+            if _preflight_view is not None:
+                _preflight_view[2].cleanup()
+                _preflight_view = None
             simulation.shutdown(code)
         sys.exit(code)
 
@@ -3923,7 +4317,7 @@ def evaluate(payload, root):
     return run({**payload, 'root': str(root), 'operation': 'evaluate'})
 
 
-def run(payload, child=False):
+def run(payload, child=False, *, consume_files=None):
     root = Path(payload['root']).resolve()
     legacy = Path(payload.get('legacyRoot') or root/'asset-library').resolve()
     operation = payload['operation']
@@ -3940,8 +4334,12 @@ def run(payload, child=False):
         from runtime.jobs import submit
         return submit(Path(__file__).resolve().parent, root, payload)
     if operation == 'job':
-        from runtime.jobs import inspect
-        return inspect(root, payload['jobId'], payload.get('action', 'status'),
+        from runtime.jobs import inspect, retry_verification
+        action = payload.get('action','status')
+        if action == 'retry_verification':
+            retry_verification(root,payload['jobId'],payload['projectId'],payload.get('generationId'),payload['requestId'])
+            action = 'status'
+        return inspect(root, payload['jobId'], action,
                        int(payload.get('cursor', 0)), payload.get('waitSeconds', 30))
     if operation == 'assets':
         filters = {key: payload[key] for key in ('kind', 'category', 'textured', 'size', 'libraryTier', 'collection', 'requiresJoints') if key in payload}
@@ -3980,7 +4378,7 @@ def run(payload, child=False):
     if operation == 'check':
         return check(payload, root)
     if operation == 'consume':
-        return consume_internal(payload, root)
+        return consume_internal(payload, root, seal_files=consume_files)
     if operation == 'read':
         path = within(root, payload['path'])
         if path.stat().st_size > 10_000_000:
@@ -4021,6 +4419,11 @@ if __name__ == '__main__':
         rubric_entry()
     elif '--kit-worker' in sys.argv:
         kit_entry(Path(sys.argv[sys.argv.index('--kit-worker') + 1]))
+    elif '--resume-verification' in sys.argv:
+        from runtime.jobs import resume_verification
+        pos = sys.argv.index('--resume-verification')
+        JOB_DIRECTORY = Path(sys.argv[pos+1])
+        resume_verification(JOB_DIRECTORY, valid_id(sys.argv[pos+2]), required_files, finalize)
     elif '--execute-job' in sys.argv:
         from runtime.jobs import execute
         JOB_DIRECTORY = Path(sys.argv[sys.argv.index('--execute-job') + 1])

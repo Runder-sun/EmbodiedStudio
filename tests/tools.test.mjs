@@ -2178,3 +2178,151 @@ for (const boundary of ['waiting_system', 'cancelled', 'job_cancelled', 'require
   } else assert.equal((await tools.call('assets_prepare', args)).structuredContent.status, 'unknown');
   assert.equal(calls, 1);
 });
+
+test('polling and inspection only omit content explicitly known to this caller', async t => {
+  const f = await fixture(t);
+  const first = await f.call('project_inspect');
+  assert.ok(first.sectionDigests.requirements);
+  const delta = await f.call('project_inspect', {knownSections:first.sectionDigests});
+  assert.equal(delta.requirements, undefined);
+  assert.ok(delta.unchangedSections.includes('requirements'));
+  const start = await f.call('assets_prepare', {requestId:'delta-prepare',assetId:'chair'});
+  const query = {jobId:start.jobId,action:'status'};
+  const complete = await f.call('job',query);
+  assert.ok(complete.receiptDigest);
+  const same = await f.call('job',{...query, cursor:complete.cursor, knownReceipt:complete.receiptDigest});
+  assert.equal(same.notModified,true);
+  assert.equal(same.result,undefined);
+  assert.ok(Object.hasOwn(await f.call('job',query),'result'));
+});
+
+test('unchanged remote polls skip state writes while transport recovery persists the project', async t => {
+  const f = await fixture(t);
+  const id = 'sys_poll_fixture';
+  const job = {id, generationId:f.scope.generationId, status:'running', cursor:1, result:null};
+  f.project.jobs.push(job);
+  f.jobs.set(id, {jobId:id, state:'running', cursor:1, result:null, events:[]});
+  const saves = [];
+  f.store.save = async projectId => saves.push(projectId);
+  await f.tools.refreshJob(f.project, job);
+  assert.deepEqual(saves, []);
+  job.transportError = 'disconnected';
+  await f.tools.refreshJob(f.project, job);
+  assert.deepEqual(saves, [f.project.id]);
+  assert.equal(job.transportError, undefined);
+});
+
+for (const change of [false, true]) {
+  test('compact file receipt ' + (change ? 'rejects a changed reader report' : 'preserves publication and file counts'), async t => {
+    let f;
+    f = await produced(t, { consumeProducedArtifacts: async (...args) => {
+      const receipt = await f.producedConsumer(...args);
+      delete receipt.files;
+      return {...receipt, fileCount:241160, totalBytes:22071312651,
+        reportSha256:(change && args[2].phase === 'terminal' ? 'e' : 'd').repeat(64)};
+    }});
+    const pending = await f.deliver();
+    await f.call('job', {jobId:pending.jobId,action:'wait',waitMs:1000});
+    f.finish(pending.jobId,f.consumer);
+    const result = await f.call('job',{jobId:pending.jobId,action:'status'});
+    assert.equal(result.delivery.accepted,!change);
+    if (!change) assert.equal(result.delivery.producedArtifacts.fileCount,241160);
+  });
+}
+
+test('a recovered sealed rollout publishes its new terminal result once without a new physics submission', async t => {
+  let calls = 0;
+  const f = await fixture(t, {remote: async query => {
+    assert.equal(query.action,'retry_verification');
+    assert.equal(query.requestId,'resume_1');
+    calls++;
+    return {jobId:query.jobId, state:'completed', verificationAttempt:'resume_1', cursor:2,
+      events:[{sequence:2,type:'verification_resumed'}], result:{episodes:[{episode:'e1'}]}};
+  }});
+  const job = {id:'j_sealed',kind:'rollout',durable:true,status:'failed',cursor:1,terminalApplied:true,terminalNotified:true,
+    generationId:f.scope.generationId,requirementVersion:f.project.generation.requirementVersion,requestHash:f.project.generation.requestHash};
+  f.project.jobs.push(job);
+  await assert.rejects(f.call('job',{jobId:job.id,action:'retry_verification'}),/请求标识/);
+  const request = {jobId:job.id,action:'retry_verification',requestId:'resume_1'};
+  assert.equal((await f.call('job',request)).status,'completed');
+  assert.equal((await f.call('job',request)).status,'completed');
+  assert.equal(calls,1);
+  assert.equal(f.project.latestEpisode.episodes[0].episode,'e1');
+});
+
+test('delivery reconnects to an in-progress receiver under the original request', async t => {
+  let f, attempts = 0;
+  f = await produced(t, { consumeProducedArtifacts: async (...args) => {
+    if (args[2].phase === 'prepare' && ++attempts === 1) return { receiverPending:true };
+    return f.producedConsumer(...args);
+  } });
+  const pending = await f.deliver();
+  for (let i=0; i<8 && !f.project.jobs.find(j=>j.id===pending.jobId)?.payload; i++) {
+    await f.call('job',{jobId:pending.jobId,action:'wait',waitMs:100});
+  }
+  assert.equal(attempts,2);
+  assert.equal(f.requests.filter(r=>r.operation==='submit' && r.task.operation==='consume').length,1);
+});
+
+test('a restarted studio resumes the receiver without repeating generation consumption', async t => {
+  const f = await produced(t, {consumeProducedArtifacts: async () => {
+    throw Object.assign(new Error('SSH exitCode=255'), {receiverUnconfirmed:true});
+  }});
+  const pending = await f.deliver();
+  await f.call('job',{jobId:pending.jobId,action:'wait',waitMs:200});
+  await f.tools.close();
+  const store = await new Store({root:f.store.root}).load();
+  const project = store.get(f.project.id), job = project.jobs.find(j=>j.id===pending.jobId);
+  assert.equal(job.preparationPhase,'produced_artifacts');
+  const recovered = createTools({store,remote:f.remote,readInternalReview:f.readInternalReview,
+    consumeProducedArtifacts:f.producedConsumer, syncTrace:async()=>assert.fail('trace repeated'),
+    consumeGeneration:async()=>assert.fail('generation repeated')});
+  t.after(()=>recovered.close());
+  await recovered.refreshJob(project,job);
+  assert.equal(job.payload.jobId,pending.jobId);
+  assert.equal(f.requests.filter(r=>r.operation==='submit' && r.task.operation==='consume').length,1);
+});
+
+test('a lost terminal verification reply stays unaccepted until an independent retry passes', async t => {
+  let f, checks=0;
+  f=await produced(t,{consumeProducedArtifacts:async (...args)=>{
+    if (args[2].phase==='terminal' && ++checks===1) throw Object.assign(new Error('lost terminal reply'),{receiverUnconfirmed:true});
+    return f.producedConsumer(...args);
+  }});
+  const pending=await f.deliver();
+  await f.call('job',{jobId:pending.jobId,action:'wait',waitMs:1000});
+  f.finish(pending.jobId,f.consumer);
+  const first=await f.call('job',{jobId:pending.jobId,action:'status'});
+  assert.equal(first.delivery,null);
+  const second=await f.call('job',{jobId:pending.jobId,action:'status'});
+  assert.equal(second.delivery.accepted,true);
+  assert.equal(checks,2);
+});
+
+test('distinct frozen revisions admit independent jobs and preserve both results after reverse completion', async t => {
+  const f = await ready(t);
+  const build = structuredClone(f.project.latestBuild);
+  build.revision = 'rev_b';
+  f.project.jobs.push({id:'build_b',kind:'build',status:'completed',revision:'rev_b',result:build});
+  const [older,newer] = await Promise.all(['rev_a','rev_b'].map(revision =>
+    f.call('robot_run',{revision,taskIds:['push'],requestId:'concurrent_'+revision})));
+  await assert.rejects(f.call('task_check',{revision:'rev_a',requestId:'same_revision'}),/已有远端作业/);
+  await assert.rejects(f.call('scene_build',{expectedSourceHash:f.project.sourceHash,requestId:'conflicting_build'}),/已有远端作业/);
+  for (const [job, revision] of [[newer,'rev_b'],[older,'rev_a']]) {
+    f.finish(job.jobId,{revision,episodes:[{revision,episode:'episode_'+revision,taskId:'push'}]});
+    await f.call('job',{jobId:job.jobId,action:'status'});
+  }
+  assert.ok(['rev_a','rev_b'].every(rev=>f.project.episodes.some(row=>row.episode==='episode_'+rev)));
+  assert.equal(f.project.latestEpisode.revision,'rev_b');
+});
+
+test('a check on another frozen revision can be cancelled without cancelling a rollout', async t => {
+  const f=await ready(t);
+  f.project.jobs.push({id:'second_build',kind:'build',status:'completed',result:{...f.project.latestBuild,revision:'rev_b'}});
+  const run=await f.call('robot_run',{revision:'rev_a',taskIds:['push'],requestId:'scope_rollout'});
+  const check=await f.call('task_check',{revision:'rev_b',taskIds:['push'],requestId:'scope_check'});
+  await f.call('job',{jobId:check.jobId,action:'cancel'});
+  assert.equal((await f.call('job',{jobId:run.jobId,action:'status'})).status,'running');
+  assert.ok(f.requests.some(r=>r.operation==='job' && r.action==='cancel' && r.jobId===check.jobId));
+  assert.ok(!f.requests.some(r=>r.operation==='job' && r.action==='cancel' && r.jobId===run.jobId));
+});

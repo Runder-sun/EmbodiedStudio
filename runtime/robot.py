@@ -455,8 +455,13 @@ def load_robot(world, id, profile_path, *, owner=None, at=(0,0,0), orientation=(
         if suffix == '.urdf':
             destination = directory/'robot-imports'/id.encode().hex()
             if destination.exists():raise ValueError('robot import output already exists')
-            imported = destination
-            model_source = _import_urdf(source, imported, profile['model'].get('importOptions', {}))
+            options = profile['model'].get('importOptions', {})
+            import_key = (directory, source, hashlib.sha256((bundle/'report.json').read_bytes()).digest(),
+                          json.dumps(options, sort_keys=True))
+            model_source = world._urdf_imports.get(import_key)
+            if model_source is None:
+                imported = destination
+                model_source = _import_urdf(source, imported, options)
         model_stage = Usd.Stage.Open(str(model_source))
         if (UsdGeom.GetStageUpAxis(model_stage) != UsdGeom.Tokens.z
                 or abs(UsdGeom.GetStageMetersPerUnit(model_stage)-1) > 1e-9):
@@ -491,6 +496,8 @@ def load_robot(world, id, profile_path, *, owner=None, at=(0,0,0), orientation=(
         if set(streams)&set(world.io['streams']):raise ValueError('robot frame-stream namespace already exists')
         world.bind(id, root, owner=owner, frame=frame if isinstance(frame, str) else None, purpose=purpose)
         world.io['ports'].update(ports);world.io['streams'].update(streams)
+        if imported is not None:
+            world._urdf_imports[import_key] = model_source
         return {'id':id, 'primPath':root, 'mountPath':mount,
             'ports':{name:id+'.'+name for name in profile['ports']},
             'streams':{name:id+'.'+name for name in profile['streams']}, 'frames':frames}

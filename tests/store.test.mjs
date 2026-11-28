@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm, appendFile, open, rename, readdir } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { mkdtemp, readFile, writeFile, mkdir, rm, appendFile, open, rename, readdir, copyFile, stat, lstat } from 'node:fs/promises';
+import { constants, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { randomUUID, createHash } from 'node:crypto';
 import vm from 'node:vm';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { Store } from '../src/store.mjs';
 import { ROOT, validId } from '../src/config.mjs';
 import { GenerationHost } from '../src/generation.mjs';
@@ -311,7 +312,7 @@ async function instrumentedStore(overrides = {}) {
   const source = (await readFile(new URL('../src/store.mjs', import.meta.url), 'utf8'))
     .replace(/^import .+;\n/gm, '').replaceAll('export ', '');
   const context = { mkdir, readFile, writeFile, rename, appendFile, readdir, open, createReadStream, createInterface,
-    path, randomUUID, createHash, ROOT, validId, Buffer, ...overrides };
+    path, randomUUID, createHash, ROOT, validId, Buffer, process, constants, stat, lstat, copyFile, execFile, promisify, ...overrides };
   vm.runInNewContext(source + '\nthis.TestStore=Store;', context);
   return context.TestStore;
 }
@@ -659,4 +660,55 @@ test('raw video recording requires explicit video-only scope and unique known ta
   const fresh = await store.create({ name: '尚未构建录像', prompt: 'SYSTEM_VERIFICATION_ONLY' });
   assert.deepEqual(store.beginGeneration(fresh.id, { requiredOutputs: ['demonstrations'], videoOnly: true,
     recordOnlyVideos: true, recordOnlyTaskIds: ['native_task'] }).recordOnlyTaskIds, ['native_task']);
+});
+
+test('project saves keep the public JSON snapshot atomic and skip unrelated serialization', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sceneagent-project-save-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new Store({ root });
+  const left = { id: 'p_a', text: '甲' }, right = { id: 'p_b', text: '乙' };
+  store.projects = [left, right];
+  await store.save();
+  right.toJSON = () => { throw new Error('unexpected serialization of unrelated project'); };
+  left.text = '新甲';
+  await store.save(left.id);
+  delete right.toJSON;
+  assert.deepEqual(JSON.parse(await readFile(store.stateFile)), [left, right]);
+  left.text = 'new slot '.repeat(3000);
+  right.text = '同时更新';
+  await Promise.all([store.save(left.id), store.save(right.id)]);
+  assert.deepEqual(JSON.parse(await readFile(store.stateFile)), [left, right]);
+});
+
+test('incremental source snapshots detect changed, removed and added files and verify the archive', async t => {
+  const {store} = await isolated(t);
+  const project = await store.create({name:'快照夹具'});
+  const dir = store.directory(project.id);
+  const file = path.join(dir,'helper.py');
+  await writeFile(file,'VALUE=1');
+  const first = await store.sourceSnapshot(project.id);
+  const quick = () => store.sourceSnapshot(project.id,'command',{incremental:true});
+  assert.equal((await quick()).sourceHash,first.sourceHash);
+  await writeFile(file,'VALUE=2');
+  const changed = await quick();
+  assert.notEqual(changed.sourceHash,first.sourceHash);
+  const archive = path.join(dir,changed.snapshotRef);
+  await writeFile(archive,'{}');
+  await quick();
+  assert.equal(JSON.parse(await readFile(archive,'utf8')).sourceFiles['helper.py'],'VALUE=2');
+  await rm(file);
+  assert.equal((await quick()).sourceFiles['helper.py'],undefined);
+  await writeFile(file,'VALUE=1');
+  assert.equal((await quick()).sourceHash,first.sourceHash);
+});
+
+test('overlapping source snapshots record one transition for the same edit', async t => {
+  const { store } = await isolated(t);
+  const p = await store.create({ name:'parallel snapshots' });
+  const prior = await store.sourceSnapshot(p.id);
+  await writeFile(path.join(store.directory(p.id),'expert.py'),'# changed\n');
+  const results = await Promise.all(Array.from({length:6},(_,i)=>store.sourceSnapshot(p.id,'request-'+i)));
+  const matching = (await store.trace(p.id)).filter(e=>e.type==='source_snapshot' && e.previousSourceHash===prior.sourceHash);
+  assert.equal(matching.length,1);
+  assert.ok(results.every(r=>r.sourceHash===matching[0].sourceHash));
 });

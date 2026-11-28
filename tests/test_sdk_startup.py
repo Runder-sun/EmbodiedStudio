@@ -46,7 +46,7 @@ class SdkStartupTests(unittest.TestCase):
             raise SystemExit(code)
         sdk.shutdown = shutdown
 
-        def run(payload, child):
+        def run(payload, child, *, consume_files=None):
             events.append('run')
             self.assertTrue(child)
             native = (operation in ('rollout', 'consume') or operation == 'observe' and not payload.get('episode')) and not payload.get('robotSetup')
@@ -57,14 +57,15 @@ class SdkStartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
             (directory/'worker-parent.json').write_text(json.dumps({'pid': os.getppid(), 'processToken': 'fixture'}))
-            (directory/'worker-request.json').write_text(json.dumps({'operation': operation, **fields}))
+            (directory/'worker-request.json').write_text(json.dumps({'operation': operation, 'root':str(directory), **fields}))
             with patch.dict(sys.modules, {'runtime.simulation': sdk}), \
                  patch.object(runtime, 'simulation', sdk, create=True), \
                  patch.object(worker.sys, 'platform', 'darwin'), \
                  patch('runtime.jobs._token', return_value='fixture'), \
                  patch.object(worker, 'run', side_effect=run), \
                  patch.object(worker, 'required_files', side_effect=lambda *_: events.append('verify') or set()), \
-                 patch('runtime.jobs.write_candidate', side_effect=lambda *_: events.append('candidate')):
+                 patch('runtime.jobs.rollout_output_files', side_effect=lambda *_: events.append('seal') or set()), \
+                 patch('runtime.jobs.write_candidate', side_effect=lambda *_, **kw: events.append('candidate')):
                 with self.assertRaises(SystemExit) as exited:
                     worker.kit_entry(directory)
             failure = json.loads((directory/'worker-failure.json').read_text()) if (directory/'worker-failure.json').exists() else None
@@ -75,7 +76,7 @@ class SdkStartupTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 events, code, failure = self.invoke(operation)
                 self.assertEqual(code, 0, failure)
-                self.assertEqual(events, ['sdk', 'run', 'finish', 'verify', 'candidate', ('exit', 0)])
+                self.assertEqual(events, ['sdk', 'run', 'finish', 'seal' if operation=='rollout' else 'verify', 'candidate', ('exit', 0)])
 
     def test_recorded_frame_and_non_native_paths_keep_their_no_sdk_startup(self):
         for operation, fields in (('observe', {'episode': 'test_episode'}), ('prepare', {}), ('build', {})):
@@ -87,7 +88,7 @@ class SdkStartupTests(unittest.TestCase):
     def test_new_robot_installation_selects_final_roots_before_starting_the_parent_sdk(self):
         events, code, failure = self.invoke('rollout', robotSetup={'robots':[{'id':'fixture'}]})
         self.assertEqual(code, 0, failure)
-        self.assertEqual(events, ['run', 'finish', 'verify', 'candidate', ('exit', 0)])
+        self.assertEqual(events, ['run', 'finish', 'seal', 'candidate', ('exit', 0)])
 
     def test_sdk_start_failure_does_not_run_or_publish_a_candidate(self):
         sdk = ModuleType('runtime.simulation')

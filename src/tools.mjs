@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { TOOL_SCHEMAS } from './mcp.mjs';
+import { TOOL_SCHEMAS, inspectSections } from './mcp.mjs';
 import { contentHash, requiredOutputs, environmentRefs } from './store.mjs';
 import { validId } from './config.mjs';
 
@@ -11,6 +11,32 @@ const operations = { assets_prepare: 'prepare', scene_build: 'build', scene_obse
 const fail = (message, status = 409) => Object.assign(new Error(message), { status });
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
+
+export function jobPollReceipt(result, args) {
+  const { events, ...state } = result;
+  const receiptDigest = contentHash(canonical(state));
+  if (args.action !== 'cancel' && !['failed','cancelled'].includes(result.status)
+      && !result.error && !result.cancellationPending && !events.length
+      && args.cursor === result.cursor && args.knownReceipt === receiptDigest) {
+    return { projectId:result.projectId, generationId:result.generationId, jobId:result.jobId,
+      state:result.state, status:result.status, cursor:result.cursor, receiptDigest, events:[], notModified:true };
+  }
+  return {...result, receiptDigest};
+}
+
+export function inspectionReceipt(result, knownSections) {
+  const reply = {...result}, sectionDigests = {}, unchangedSections = [];
+  for (const key of inspectSections) {
+    if (result[key] === undefined) continue;
+    const fingerprint = contentHash(canonical([result.projectId,result.generationId,key,result[key]]));
+    sectionDigests[key] = fingerprint;
+    if (knownSections?.[key] === fingerprint) {
+      delete reply[key];
+      unchangedSections.push(key);
+    }
+  }
+  return {...reply, sectionDigests, unchangedSections};
+}
 
 function validate(schema, value, label) {
   if (schema.type === 'object') {
@@ -85,13 +111,17 @@ function inspectSummary(inspected, published) {
 
 export function createTools({ store, remote, publish = () => {}, onJobTerminal = async () => {},
   onDelivery, onSystemWait, syncTrace, consumeGeneration, consumeProducedArtifacts, readInternalReview, stageOnlineAsset, sourceBusy = () => false }) {
-  const reservations = new Map(), inFlight = new Map(), onlinePreparations = new Map();
+  const reservations = new Set(), inFlight = new Map(), onlinePreparations = new Map();
   const terminalApplications = new Map();
   // Local abort handles only; persistent Job fields remain the state authority.
   let closed = false, closePromise;
 
-  function releaseReservation(project, job) {
-    if (reservations.get(project.id) === job.id) reservations.delete(project.id);
+  const revisionKinds = new Set(['rollout','check','observe']);
+  function conflicts(project, candidate) {
+    return project.jobs.some(other => other !== candidate && (reservations.has(other.id) || other.durable && (active.has(other.status)
+      || other.kind === 'consume' && other.status === 'completed' && other.terminalApplied === false))
+      && !(revisionKinds.has(candidate.kind) && revisionKinds.has(other.kind)
+        && validId(candidate.revision) && validId(other.revision) && candidate.revision !== other.revision));
   }
 
   function scope(args, name) {
@@ -158,6 +188,8 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     const outputs = job.requiredOutputs || requiredOutputs();
     const episodes = job.reviewedEpisodes.map(({ episodeId, taskId, use, revision }) => ({ episodeId, taskId, use,
       ...(job.environmentRefs ? { revision } : {}) }));
+    const compact = result?.files === undefined && Number.isSafeInteger(result?.fileCount) && result.fileCount > 0
+      && Number.isSafeInteger(result.totalBytes) && result.totalBytes >= 0 && /^[a-f0-9]{64}$/.test(result.reportSha256 || '');
     if (result?.schema !== 'sceneagent-produced-consumption-v1' || result.passed !== true
       || result.manifestRef !== pointer.manifestRef || result.sha256 !== pointer.sha256
       || contentHash(canonical(result.binding || {})) !== contentHash(canonical(binding))
@@ -165,11 +197,12 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       || result.frozenManifestRef !== root+'manifest.json' || !inside(result.artifactRef)
       || outputs.includes('evaluation') && (!inside(result.environmentRoot) || result.products?.environment?.root !== result.environmentRoot)
       || outputs.includes('generation') && !result.products?.generation || outputs.includes('demonstrations') && !result.products?.robot
-      || !Array.isArray(result.files) || !result.files.length
+      || !compact && (!Array.isArray(result.files) || !result.files.length
       || result.files.some(row => !inside(row?.artifactRef) || !Number.isSafeInteger(row.bytes) || row.bytes < 0 || !/^[a-f0-9]{64}$/.test(row.sha256 || ''))
-      || new Set(result.files.map(row => row.artifactRef)).size !== result.files.length) throw fail('生成器产物清单、来源或冻结文件消费未通过');
+      || new Set(result.files.map(row => row.artifactRef)).size !== result.files.length)) throw fail('生成器产物清单、来源或冻结文件消费未通过');
     return { manifestRef: result.manifestRef, sha256: result.sha256, frozenManifestRef: result.frozenManifestRef,
-      environmentRoot: result.environmentRoot, binding: result.binding, episodes: result.episodes, products: result.products, files: result.files };
+      environmentRoot: result.environmentRoot, binding: result.binding, episodes: result.episodes, products: result.products, ...(compact
+        ? {fileCount:result.fileCount, totalBytes:result.totalBytes, reportSha256:result.reportSha256} : {files:result.files}) };
   }
 
   function deliveryGaps(project, job, consumer) {
@@ -263,6 +296,11 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     return gaps;
   }
 
+  function latestCompleted(project, job) {
+    return !project.jobs.slice(project.jobs.indexOf(job)+1).some(later =>
+      later.kind === job.kind && later.status === 'completed' && later.result);
+  }
+
   function applyTerminal(project, job) {
     if (terminalApplications.has(job.id)) return terminalApplications.get(job.id);
     const pending = Promise.resolve().then(() => applyTerminalOnce(project, job)).finally(() => {
@@ -294,18 +332,24 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
         delete project.latestEpisode;
         artifactsFor(project, result.artifacts);
       } else if (job.kind === 'rollout') {
-        project.latestEpisode = result;
         project.episodes ||= [];
         for (const episode of result.episodes || (result.episode ? [result] : [])) {
           if (!project.episodes.some(row => row.episode === episode.episode)) project.episodes.push(episode);
         }
-        artifactsFor(project, result.artifacts || result.episodes?.[0]?.artifacts);
-        if (result.media) {
-          const primary = result.media.cameras?.find(row => row.cameraId === result.media.primaryCameraId);
-          if (primary?.video) artifactsFor(project, { video: primary.video });
-          else delete project.artifacts.video;
+        if (latestCompleted(project,job)) {
+          project.artifacts = {};
+          artifactsFor(project,project.latestBuild?.artifacts);
+          project.latestEpisode = result;
+          artifactsFor(project, result.artifacts || result.episodes?.[0]?.artifacts);
+          if (result.media) {
+            const primary = result.media.cameras?.find(row => row.cameraId === result.media.primaryCameraId);
+            if (primary?.video) artifactsFor(project, { video: primary.video });
+            else delete project.artifacts.video;
+          }
         }
-      } else if (job.kind === 'check') project.latestCheck = result;
+      } else if (job.kind === 'check') {
+        if (latestCompleted(project,job)) project.latestCheck = result;
+      }
       else if (job.kind === 'prepare') project.latestPreparedAsset = result;
       else if (job.kind === 'consume') {
         // Re-read sources at the acceptance boundary; native file edits bypass HTTP.
@@ -324,6 +368,15 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
           if (job.producedArtifacts) {
             if (typeof consumeProducedArtifacts !== 'function') throw fail('生成器产物消费者尚未接入');
             const produced = await consumeProducedArtifacts(project, job.producedArtifacts, { job, phase: 'terminal' });
+            if (produced?.receiverPending) {
+              if (job.stage !== 'delivery_terminal_verification') {
+                job.stage = 'delivery_terminal_verification';
+                await store.save(project.id); publish();
+              }
+              return;
+            }
+            delete job.transportError;
+            if (job.stage === 'delivery_terminal_verification') delete job.stage;
             if (contentHash(canonical(producedSummary(project, job, produced))) !== contentHash(canonical(producedSummary(project, job, job.producedArtifactsConsumer)))) throw fail('生成器产物冻结清单在最终边界变化');
             job.producedArtifactsConsumer = produced;
             if (stopped(project)) throw fail('生成任务已停止，不能接受新交付');
@@ -331,7 +384,15 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
             if (project.sourceHash !== job.sourceHash || project.generation?.id !== job.generationId
               || project.generation.requirementVersion !== job.requirementVersion || project.generation.requestHash !== job.requestHash) throw fail('产物核对期间源码或需求变化');
           }
-        } catch (error) { missing.push(error.message); }
+        } catch (error) {
+          if (error.receiverUnconfirmed) {
+            job.stage = 'delivery_terminal_verification';
+            job.transportError = error.message;
+            await store.save(project.id); publish();
+            return;
+          }
+          missing.push(error.message);
+        }
         const receipt = { generationId: job.generationId, requirementVersion: job.requirementVersion,
           requestHash: job.requestHash, projectId: project.id, revision: job.revision, requestId: job.requestId, sourceHash: job.sourceHash,
           accepted: !missing.length, status: missing.length ? 'incomplete' : 'accepted', missing,
@@ -357,7 +418,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     await store.save();
   }
 
-  async function refreshJob(project, job, { action = 'status', cursor = job.cursor || 0, waitMs = 0 } = {}) {
+  async function refreshJob(project, job, { action = 'status', cursor = job.cursor || 0, waitMs = 0, requestId } = {}) {
     if (job.generationId !== project.generation?.id) {
       if (terminal.has(job.status) && ['status', 'wait'].includes(action)) return publicJob(project, job);
       throw fail('作业属于不同生成任务');
@@ -368,11 +429,22 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
         timer = setTimeout(resolve, Math.min(30000, waitMs));
       })]); } finally { clearTimeout(timer); }
     }
-    if (terminal.has(job.status)) {
+    if (action === 'retry_verification' && requestId && job.lastVerificationAttempt === requestId) action = 'status';
+    const retry = action === 'retry_verification';
+    if (retry && (!requestId || job.kind !== 'rollout' || !job.durable
+      || job.generationId !== project.generation?.id || stopped(project) || project.generation.status === 'complete' || project.generation.waitingSystem
+      || job.requirementVersion !== project.generation.requirementVersion || job.requestHash !== project.generation.requestHash
+      || conflicts(project, job))) throw fail('恢复验收需要本轮原作业和稳定请求标识');
+    if (terminal.has(job.status) && (!retry || job.status === 'completed')) {
       await applyTerminal(project, job);
       return publicJob(project, job);
     }
-    if (job.pendingPreparation && reservations.get(project.id) === job.id) {
+    if ((action === 'cancel' || job.cancelRequested) && job.producedArtifacts && job.preparationPhase === 'produced_artifacts' && job.preparationTask) {
+      job.cancelRequested = true;
+      await store.save(project.id);
+      await consumeProducedArtifacts(project, job.producedArtifacts, {job,phase:'cancel_prepare'});
+    }
+    if (job.pendingPreparation && reservations.has(job.id)) {
       if (action === 'cancel' && !terminal.has(job.status)) {
         job.cancelRequested = true;
         if (job.preparationPhase === 'remote_submit') { await store.save(); publish(); }
@@ -381,23 +453,34 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
           if (job.pendingPreparation === 'online_asset') job.error = '已取消：未提交后续远端计算；在线暂存进程是否退出以清理回执为准。';
           await applyTerminal(project, job);
           onlinePreparations.get(job.id)?.controller.abort(new Error('用户已取消在线准备；未提交后续远端计算。'));
-          if (['trace_sync', 'online_stage'].includes(job.preparationPhase)) releaseReservation(project, job);
+          if (['trace_sync', 'online_stage'].includes(job.preparationPhase)) reservations.delete(job.id);
         }
+      }
+      return publicJob(project, job);
+    }
+    if (job.producedArtifacts && job.preparationTask && !job.payload && !reservations.has(job.id) && active.has(job.status)) {
+      if (action === 'cancel' || job.cancelRequested) {
+        job.cancelRequested = true;
+        job.status = 'cancelled';
+        delete job.preparationTask; delete job.pendingPreparation; delete job.preparationPhase;
+        await store.save(project.id); await applyTerminal(project, job);
+      } else if (!closed && !conflicts(project,job)) {
+        await startDeliveryPreparation(project, job);
       }
       return publicJob(project, job);
     }
     if (job.cancelRequested && job.payload) action = 'cancel';
     if (job.status === 'queued' && !job.payload) {
-      if (reservations.has(project.id)) return publicJob(project, job);
+      if (reservations.has(job.id)) return publicJob(project, job);
       job.status = 'failed';
       job.error = '作业在提交前被中断，请使用新请求标识重新尝试。';
-      delete job.pendingPreparation; delete job.preparationPhase;
+      delete job.pendingPreparation; delete job.preparationPhase; delete job.preparationTask;
       await applyTerminal(project, job);
       return publicJob(project, job);
     }
     if (inFlight.has(job.id)) {
       await inFlight.get(job.id);
-      if (action !== 'cancel') return publicJob(project, job);
+      if (action !== 'cancel' && (!retry || job.status === 'completed')) return publicJob(project, job);
     }
     if (job.status === 'queued' && job.payload) {
       job.status = 'unknown';
@@ -407,33 +490,134 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     }
     const pending = (async () => {
       try {
+        if (retry && job.status === 'failed') {
+          job.verificationRetry = requestId;
+          job.status = 'unknown';
+          await store.save(project.id);
+        }
+        if (retry && (stopped(project) || project.generation?.id !== job.generationId || project.generation.waitingSystem
+          || project.generation.requirementVersion !== job.requirementVersion || project.generation.requestHash !== job.requestHash))
+          throw fail('恢复验收时生成任务绑定已经变化');
         const update = await remote({ operation: 'job', projectId: project.id, generationId: job.generationId,
-          jobId: job.id, action, cursor, waitSeconds: Math.min(30, Math.max(0, waitMs / 1000)) });
+          jobId: job.id, action, cursor, ...(retry ? {requestId} : {}), waitSeconds: Math.min(30, Math.max(0, waitMs / 1000)) });
         if (update.jobId && update.jobId !== job.id) throw fail('远端作业身份不匹配');
         if (!active.has(update.state) && !terminal.has(update.state)) throw fail('远端作业状态无效');
         const events = update.events || [];
+        if (active.has(update.state) && !events.length && job.status === update.state
+          && (update.cursor ?? 0) <= (job.cursor ?? 0) && job.result === update.result
+          && (job.error || null) === (update.error || null) && !job.transportError) return publicJob(project, job);
         for (const event of events) {
           if (event.sequence > (job.cursor || 0)) await store.record(project.id, { type: 'domain_event', jobId: job.id, ...event });
           if (event.type === 'progress') { job.stage = event.stage; job.message = event.message; }
         }
         job.cursor = Math.max(job.cursor || 0, update.cursor || 0);
+        if (job.verificationRetry && update.verificationAttempt === job.verificationRetry) {
+          job.terminalApplied = false; job.terminalNotified = false;
+          job.lastVerificationAttempt = update.verificationAttempt;
+          const observed = project.generation.observedJobTerminals;
+          if (observed?.includes(job.id)) project.generation.observedJobTerminals = observed.filter(id => id !== job.id);
+          delete job.endedAt;
+          delete job.applicationError;
+          delete job.verificationRetry;
+        } else if (terminal.has(update.state)) delete job.verificationRetry;
         job.status = update.state;
         job.result = update.result;
         job.error = update.error || null;
         if (terminal.has(job.status)) delete job.cancelRequested;
         delete job.transportError;
-        await store.save(); publish();
+        await store.save(project.id); publish();
         if (terminal.has(job.status)) await applyTerminal(project, job);
         return publicJob(project, job, events);
       } catch (error) {
         job.transportError = error.message;
-        await store.save(); publish();
+        await store.save(project.id); publish();
         throw error;
       }
     })();
     inFlight.set(job.id, pending);
     try { return await pending; }
     finally { if (inFlight.get(job.id) === pending) inFlight.delete(job.id); }
+  }
+
+  function startDeliveryPreparation(project, job) {
+    if (inFlight.has(job.id)) return inFlight.get(job.id);
+    reservations.add(job.id);
+    const task = job.preparationTask;
+    let changed = true;
+    const pending = Promise.resolve().then(async () => {
+      try {
+        admit(project, job);
+        if (job.preparationPhase === 'trace_sync') {
+          await syncTrace(project);
+          admit(project, job);
+          job.preparationPhase = 'generation_consumer';
+          await store.save(project.id);
+        }
+        if (job.preparationPhase === 'generation_consumer') {
+          if (requiredOutputs(job.requiredOutputs).includes('generation')) {
+            job.generationConsumer = await consumeGeneration(project);
+            admit(project, job);
+            if (job.generationConsumer?.passed !== true || !(job.generationConsumer.sampleCount > 0)) throw fail('场景生成轨迹消费者未通过');
+          }
+          job.preparationPhase = 'produced_artifacts';
+          await store.save(project.id);
+        }
+        if (job.preparationPhase === 'produced_artifacts') {
+          if (job.producedArtifacts) {
+            if (typeof consumeProducedArtifacts !== 'function') throw fail('生成器产物消费者尚未接入');
+            const produced = await consumeProducedArtifacts(project, job.producedArtifacts, { job, phase:'prepare' });
+            if (closed) return;
+            admit(project, job);
+            if (produced?.receiverPending) {
+              const message = produced.receiver?.phase === 'reading_formats' ? '远端正在核验训练和交付格式' : '远端正在准备冻结交付包';
+              changed = job.stage !== 'produced_artifacts' || job.message !== message || Boolean(job.transportError);
+              delete job.transportError;
+              job.stage = 'produced_artifacts';
+              job.message = message;
+              return;
+            }
+            producedSummary(project, job, produced);
+            job.producedArtifactsConsumer = produced;
+            if (requiredOutputs(job.requiredOutputs).includes('evaluation')) task.environmentRoot = produced.environmentRoot;
+          }
+          delete job.transportError;
+          job.preparationPhase = 'source_snapshot';
+          await store.save(project.id);
+        }
+        const preparedSource = await store.sourceSnapshot(project.id, 'delivery_prepared');
+        admit(project, job);
+        if (preparedSource.sourceHash !== job.sourceHash) throw fail('工程源码已经变化，交付必须重新申请');
+        job.internalReview = await readInternalReview(project, job.reviewPointer, {job,checkpoint:job.internalReview.checkpoint,phase:'prepared'});
+        admit(project, job);
+        if (job.internalReview?.schema !== 'sceneagent-internal-review-v2' || job.internalReview.decision !== 'pass') throw fail('当前内部独立审核合同或结论无效');
+        if (contentHash(job.internalReview.episodes) !== contentHash(job.reviewedEpisodes)) throw fail('固定审核示范集合变化');
+        delete job.stage; delete job.message;
+        await submitRemote(project, job, task);
+      } catch (error) {
+        if (closed && job.producedArtifacts && job.preparationPhase !== 'trace_sync' && !job.payload && !terminal.has(job.status)) return;
+        if (!terminal.has(job.status) && !job.payload && job.preparationPhase === 'produced_artifacts' && error.receiverUnconfirmed) {
+          changed = job.transportError !== error.message;
+          job.transportError = error.message;
+          return;
+        }
+        if (terminal.has(job.status) && job.payload) job.applicationError = error.message;
+        else if (!terminal.has(job.status)) { job.status = job.cancelRequested || project.generation?.cancelRequestedAt ? 'cancelled' : 'failed'; job.error = error.message; }
+        await store.save(); publish();
+        if (terminal.has(job.status)) await applyTerminal(project, job);
+      } finally {
+        if (job.payload || terminal.has(job.status)) {
+          delete job.pendingPreparation; delete job.preparationPhase; delete job.preparationTask;
+        }
+        reservations.delete(job.id);
+        if (inFlight.get(job.id) === pending) inFlight.delete(job.id);
+        if (changed && !(closed && job.producedArtifacts && !job.payload && !terminal.has(job.status))) {
+          await store.save(project.id); publish();
+        }
+        if (job.cancelRequested && job.payload && active.has(job.status)) await refreshJob(project, job, { action:'cancel' });
+      }
+    });
+    inFlight.set(job.id, pending);
+    return pending;
   }
 
   async function submitRemote(project, job, task) {
@@ -469,7 +653,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       await inFlight.get(job.id);
       return publicJob(project, job);
     }
-    if (reservations.has(project.id)) return publicJob(project, job);
+    if (reservations.has(job.id) || conflicts(project,job)) return publicJob(project, job);
     admit(project, job);
     // This is an explicit retransmission, not a new attempt. Remote submit
     // serializes the same request identity and returns any existing job.
@@ -497,6 +681,8 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       if (existing.inputHash !== digest) throw fail('同一 requestId 不能使用不同输入');
       return publicJob(project, existing);
     }
+    if (name === 'robot_run' && args.pngCompressionLevel !== undefined
+      && manifest(project,args.revision).result.capabilities?.pngCompressionLevel !== true) throw fail('此冻结版本不支持显式 PNG 压缩级别。');
     if (name === 'robot_run' && args.rubricSeconds !== undefined
       && manifest(project, args.revision).result.capabilities?.adjustableRubricBudget !== true) throw fail('旧环境版本不支持显式评分预算；请显式构建兼容的新版本，原版本与记录保留。');
     admit(project, null, name);
@@ -512,7 +698,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
         || !pointer.manifestRef.startsWith(`projects/${project.id}/delivery/`)
         || pointer.manifestRef.split('/').some(part => !part || part === '.' || part === '..')) throw fail('新的交付合同需要本工程 producedArtifacts 产物清单及 SHA256', 400);
     }
-    if (reservations.has(project.id) || project.jobs.some(job => job.durable && active.has(job.status))) throw fail('这个项目已有远端作业正在执行');
+    if (conflicts(project, {kind:operations[name],revision:args.revision})) throw fail('这个项目已有远端作业正在执行');
     if (sourceBusy(project.id)) throw fail('工程源文件正在保存，请稍后重试');
     const job = { id: 'j_' + contentHash(`${project.id}:${args.generationId}:${requestId}`).slice(0, 24),
       requestId, inputHash: digest, name, kind: operations[name], durable: true, status: 'queued', cursor: 0,
@@ -521,7 +707,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       startedAt: new Date().toISOString(), terminalApplied: false, pendingPreparation: 'submission' };
     if (TOOL_SCHEMAS[name].inputSchema.properties.workerTimeoutSeconds) job.workerTimeoutSeconds = args.workerTimeoutSeconds ?? 900;
     if (args.rubricSeconds !== undefined) job.rubricSeconds = args.rubricSeconds;
-    reservations.set(project.id, job.id);
+    reservations.add(job.id);
     project.jobs.push(job);
     let preparing = false;
     try {
@@ -614,54 +800,10 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
         job.evidence = args.evidence || [];
         job.pendingPreparation = 'generation_consumer';
         job.preparationPhase = 'trace_sync';
+        job.preparationTask = task;
         await store.save(); publish();
         preparing = true;
-        const preparation = (async () => {
-          try {
-            await syncTrace(project);
-            admit(project, job);
-            if (project.generation?.id !== job.generationId || project.generation.requirementVersion !== job.requirementVersion || project.generation.requestHash !== job.requestHash) throw fail('交付需求版本已经变化');
-            if (outputs.includes('generation')) {
-              job.preparationPhase = 'generation_consumer';
-              job.generationConsumer = await consumeGeneration(project);
-              admit(project, job);
-              if (job.generationConsumer?.passed !== true || !(job.generationConsumer.sampleCount > 0)) throw fail('场景生成轨迹消费者未通过');
-            }
-            if (job.producedArtifacts) {
-              if (typeof consumeProducedArtifacts !== 'function') throw fail('生成器产物消费者尚未接入');
-              job.preparationPhase = 'produced_artifacts';
-              const produced = await consumeProducedArtifacts(project, job.producedArtifacts, { job, phase: 'prepare' });
-              admit(project, job);
-              producedSummary(project, job, produced);
-              job.producedArtifactsConsumer = produced;
-              if (outputs.includes('evaluation')) task.environmentRoot = produced.environmentRoot;
-            }
-            job.preparationPhase = 'source_snapshot';
-            const preparedSource = await store.sourceSnapshot(project.id, 'delivery_prepared');
-            admit(project, job);
-            if (preparedSource.sourceHash !== job.sourceHash) throw fail('工程源码已经变化，交付必须重新申请');
-            if (project.generation?.id !== job.generationId || project.generation.requirementVersion !== job.requirementVersion || project.generation.requestHash !== job.requestHash) throw fail('交付需求版本已经变化');
-            job.internalReview = await readInternalReview(project, job.reviewPointer, { job, checkpoint: job.internalReview.checkpoint, phase: 'prepared' });
-            admit(project, job);
-            if (job.internalReview?.schema !== 'sceneagent-internal-review-v2' || job.internalReview.decision !== 'pass') throw fail('当前内部独立审核合同或结论无效');
-            if (contentHash(job.internalReview.episodes) !== contentHash(job.reviewedEpisodes)) throw fail('固定审核示范集合变化');
-            await submitRemote(project, job, task);
-          } catch (error) {
-            if (terminal.has(job.status) && job.payload) job.applicationError = error.message;
-            else if (!terminal.has(job.status)) { job.status = job.cancelRequested || project.generation?.cancelRequestedAt ? 'cancelled' : 'failed'; job.error = error.message; }
-            await store.save(); publish();
-            if (terminal.has(job.status)) await applyTerminal(project, job);
-          } finally {
-            delete job.pendingPreparation;
-            delete job.preparationPhase;
-            releaseReservation(project, job);
-            if (inFlight.get(job.id) === preparation) inFlight.delete(job.id);
-            await store.save(); publish();
-            if (job.cancelRequested && active.has(job.status)) await refreshJob(project, job, { action: 'cancel' });
-          }
-        })();
-        inFlight.set(job.id, preparation);
-        void preparation.catch(() => {});
+        startDeliveryPreparation(project, job);
         return publicJob(project, job);
       } else if (args.revision) {
         const locked = manifest(project, args.revision);
@@ -685,7 +827,10 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
         }
       }
       if (name === 'scene_observe' && args.episodeId) { task.episode = args.episodeId; delete task.episodeId; }
-      if (name === 'robot_run') task.purpose ||= 'demonstration';
+      if (name === 'robot_run') {
+        task.purpose ||= 'demonstration';
+        task.hostSubmissionIndex = project.jobs.indexOf(job);
+      }
       if (name === 'robot_run') {
         const locked = manifest(project, args.revision).result;
         const selectedEnvironment = project.generation.environmentRefs?.find(row => row.revision === args.revision);
@@ -756,7 +901,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
           } finally {
             if (closed && onlinePreparations.get(job.id) !== local && job.preparationPhase !== 'remote_submit') return;
             delete job.pendingPreparation; delete job.preparationPhase;
-            releaseReservation(project, job);
+            reservations.delete(job.id);
             if (inFlight.get(job.id) === preparation) inFlight.delete(job.id);
             await store.save(); publish();
             if (job.cancelRequested && active.has(job.status)) await refreshJob(project, job, { action: 'cancel' });
@@ -777,7 +922,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     } finally {
       if (!preparing) {
         delete job.pendingPreparation; delete job.preparationPhase;
-        releaseReservation(project, job);
+        reservations.delete(job.id);
         if (job.cancelRequested && active.has(job.status)) await refreshJob(project, job, { action: 'cancel' });
       }
     }
@@ -828,14 +973,14 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       } else if (name === 'job') {
         const job = project.jobs.find(row => row.id === args.jobId && row.generationId === args.generationId);
         if (!job) throw fail('作业不属于当前项目与生成任务');
-        result = await refreshJob(project, job, { action: args.action, cursor: args.cursor, waitMs: args.waitMs ?? (args.action === 'wait' ? 30000 : 0) });
+        result = await refreshJob(project, job, { action: args.action, requestId:args.requestId, cursor: args.cursor, waitMs: args.waitMs ?? (args.action === 'wait' ? 30000 : 0) });
       } else if (name === 'assets_lookup') {
         result = await remote({ ...args, operation: 'assets', limit: args.limit || 8 });
       } else if (name === 'project_inspect') {
-        const source = await store.sourceSnapshot(project.id, event.eventId);
+        const source = await store.sourceSnapshot(project.id, event.eventId, {incremental:true});
         const revision = args.baseRevision || project.latestBuild?.revision;
         const published = revision ? manifest(project, revision).result : null;
-        const inspected = await remote({ operation: 'inspect', projectId: project.id, generationId: args.generationId, revision, nodeId: args.nodeId });
+        const inspected = await remote({ operation: 'inspect', summaryOnly: true, projectId: project.id, generationId: args.generationId, revision, nodeId: args.nodeId });
         result = { ...inspectSummary(inspected, published), projectId: project.id, generationId: project.generation.id, originalRequest: project.prompt,
           requirements: project.requirements, requirementVersion: project.generation.requirementVersion,
           requestHash: project.generation.requestHash, requiredOutputs: project.generation.requiredOutputs,
@@ -857,12 +1002,14 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
             success: job.result?.success ?? job.result?.score?.success, error: job.error || job.transportError || job.applicationError })),
           delivery: project.delivery || null };
       } else result = await submit(project, name, args, event);
+      if (name === 'job') result = jobPollReceipt(result, args);
+      if (name === 'project_inspect') result = inspectionReceipt(result, args.knownSections);
       await store.record(project.id, { type: 'tool_result', name, callEventId: event.eventId, result });
-      await store.save();
+      await store.save(project.id);
       return response(result);
     } catch (error) {
       await store.record(project.id, { type: 'tool_result', name, callEventId: event.eventId, error: error.message });
-      await store.save();
+      await store.save(project.id);
       throw error;
     }
   }
@@ -870,7 +1017,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
   const timer = setInterval(() => {
     if (closed) return;
     for (const project of store.projects) for (const job of project.jobs) {
-      if (job.durable && job.generationId === project.generation?.id && (active.has(job.status) || terminal.has(job.status) && (!job.terminalApplied || !job.terminalNotified)) && !inFlight.has(job.id) && !reservations.has(project.id)) {
+      if (job.durable && job.generationId === project.generation?.id && (active.has(job.status) || terminal.has(job.status) && (!job.terminalApplied || !job.terminalNotified)) && !inFlight.has(job.id) && !reservations.has(job.id)) {
         void refreshJob(project, job).catch(() => {});
       }
     }
@@ -898,7 +1045,7 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
             await applyTerminal(item.project, item.job);
           }
           delete item.job.pendingPreparation; delete item.job.preparationPhase;
-          releaseReservation(item.project, item.job);
+          reservations.delete(item.job.id);
           if (inFlight.get(item.job.id) === item.promise) inFlight.delete(item.job.id);
           onlinePreparations.delete(item.job.id);
         }

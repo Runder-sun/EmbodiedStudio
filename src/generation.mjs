@@ -8,6 +8,7 @@ export class GenerationHost {
   constructor({ store, codex, continueTurn, ensureThread = null, stopWork = async () => {}, publish = () => {}, hasApprovals = () => false, hasOpeningInput = () => false, readNativeWork = async () => ({ ready: true, completed: [] }), now = Date.now }) {
     Object.assign(this, { store, codex, continueTurn, ensureThread, stopWork, publish, hasApprovals, hasOpeningInput, readNativeWork, now });
     this.queues = new Map();
+    this.unsaved = new WeakSet();
   }
 
   _serial(project, action) {
@@ -22,7 +23,9 @@ export class GenerationHost {
 
   async _save(project, event) {
     if (event) await this.store.record(project.id, event);
-    await this.store.save();
+    this.unsaved.add(project);
+    await this.store.save(project.id);
+    this.unsaved.delete(project);
     this.publish(project);
     return project.generation;
   }
@@ -34,6 +37,7 @@ export class GenerationHost {
       if (project.activeTurnId && project.activeTurnId !== turn.id) return generation;
       generation.completedTurnIds ??= [];
       if (generation.completedTurnIds.includes(turn.id)) return generation;
+      this.unsaved.add(project);
       generation.completedTurnIds.push(turn.id);
       project.activeTurnId = null;
       if (generation.waitingSystem && generation.pendingContinuation?.turnId === turn.id) generation.pendingContinuation = null;
@@ -49,6 +53,7 @@ export class GenerationHost {
       if (!jobTerminal.has(job.status)) return this._reconcile(project);
       generation.observedJobTerminals ??= [];
       if (generation.observedJobTerminals.includes(job.id)) return generation;
+      this.unsaved.add(project);
       generation.observedJobTerminals.push(job.id);
       return this._reconcile(project);
     });
@@ -235,8 +240,11 @@ export class GenerationHost {
       return await this.codex.readThread(threadId, { includeTurns });
     } catch (error) {
       if (project.generation !== generation || project.threadId !== threadId) return undefined;
-      generation.status = generation.waitingSystem ? 'waiting_system' : 'recovering';
-      generation.recoveryIssue = `无法查询原生会话，尚未确认是否可续接：${error.message}`;
+      const status = generation.waitingSystem ? 'waiting_system' : 'recovering';
+      const issue = `无法查询原生会话，尚未确认是否可续接：${error.message}`;
+      if (!this.unsaved.has(project) && generation.status === status && generation.recoveryIssue === issue) return undefined;
+      generation.status = status;
+      generation.recoveryIssue = issue;
       await this._save(project);
       return undefined;
     }
@@ -244,6 +252,7 @@ export class GenerationHost {
 
   async _waiting(project, native) {
     const generation = project.generation, pending = generation.pendingContinuation, threadId = project.threadId;
+    const previousStatus = generation.status, previousTurn = project.activeTurnId;
     generation.status = 'waiting_system';
     if (pending && !pending.dispatchAttemptedAt) generation.pendingContinuation = null;
     if (project.activeTurnId || pending?.dispatchAttemptedAt) {
@@ -260,6 +269,8 @@ export class GenerationHost {
       }
     }
     generation.status = 'waiting_system';
+    if (!this.unsaved.has(project) && previousStatus === generation.status
+      && previousTurn === project.activeTurnId && pending === generation.pendingContinuation) return generation;
     return this._save(project);
   }
 
@@ -343,6 +354,7 @@ export class GenerationHost {
     if (!this._recordOnlyVideos(generation)) return null;
     const selected = new Map();
     for (const job of this._jobs(project).filter(job => job.kind === 'rollout' && job.status === 'completed')) {
+      if (job.requirementVersion !== generation.requirementVersion || job.requestHash !== generation.requestHash) continue;
       if (job.result?.projectId && job.result.projectId !== project.id) continue;
       for (const episode of job.result?.episodes ?? (job.result?.episode ? [job.result] : [])) {
         const purpose = episode.purpose ?? job.payload?.task?.purpose;

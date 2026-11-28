@@ -27,3 +27,7 @@ For a batch, reuse the frozen expert on the required layouts. Each layout has it
 Read the actual score, execution result, and demonstration eligibility for each proposed episode and submit it to the existing independent internal review. Reuse images and evidence from the same revision. Recheck changed or unexamined areas. Entering a new layout or export stage does not call for repeating all historical work. Review of one layout cannot certify others.
 
 Use the existing progress record to indicate whether you are developing the expert or collecting with it. Record the valid behavior and its scope, successful layouts, the next work item, and references to actual jobs and failures. Use available job timings for startup, execution, and recording. Treat missing times as unknown and avoid adding nested intervals. Report progress through newly qualified demonstrations, success on distinct layouts, and elapsed time. File, build, and tool-call counts do not measure output.
+
+## Checking scores against actual execution
+
+Use `npm run --silent scene -- rubric-audit PROJECT EPISODE` when a recorded behavior appears to satisfy the task but its score is false or unavailable. Review individual near misses, check for false negatives from excessively narrow thresholds, and compare with counterexamples. The original execution and score remain available for independent consumers.

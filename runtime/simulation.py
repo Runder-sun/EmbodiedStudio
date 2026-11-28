@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict
 import hashlib
@@ -12,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -21,7 +24,7 @@ import time
 import numpy as np
 import trimesh
 
-from runtime.jobs import measure, shutdown_started
+from runtime.jobs import measure, shutdown_started, first_milestone
 from runtime.records import Recorder, atomic_json
 
 VERSION = '6.0.0.1'
@@ -34,8 +37,19 @@ COLLISION_RECIPE = {'version': 'physx-convex-local-v1', 'parameters': {
     'MinThickness': .0010000000474974513, 'ShrinkWrap': False, 'VoxelResolution': 500000}}
 
 
+def _frame_identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('policy frame requires a regular file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _digest(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    value = hashlib.sha256()
+    with Path(path).open('rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+            value.update(block)
+    return value.hexdigest()
 
 
 
@@ -43,7 +57,8 @@ def _digest(path):
 def _asset_scene(node):
     path = Path(node['path'])
     if path.suffix.lower() == '.glb':
-        document, _ = _glb_document(path)
+        with path.open('rb') as stream:
+            document, _ = _glb_parts(stream)
         from runtime.assets import _validate_gltf_materials
         _validate_gltf_materials(document, all_samplers=False)
     scene = trimesh.load(path, force='scene', process=False)
@@ -1332,69 +1347,45 @@ def _contact_vector(value, size):
         valid = False
     if not valid:
         raise ValueError('nonfinite or malformed native _contact_vector: '+repr(value))
-    return [float(x) for x in value]
+    return value
 
 
 def _contact_u64(value, allow_zero=False):
     if type(value) is not int or not (0 if allow_zero else 1) <= value < 2**64:
         raise ValueError('missing or invalid uint64 identity: '+repr(value))
-    return str(value)
+    return value
 
 
-def _copy_public_contacts(result, stage_id, decode_path):
-    # Locked expectation from the existing native consumer and two-array SDK callback contract.
-    # An observed different arity is a failed probe, never a guessed alternate decoder.
-    if not isinstance(result, tuple):
-        raise ValueError('get_contact_report is not a tuple: '+str(type(result)))
-    if len(result) != 2:
-        raise ValueError('get_contact_report expected exactly two arrays; observed arity '+str(len(result)))
+def _native_contact_arrays(result, stage_id, path_index):
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise ValueError('get_contact_report requires exactly two arrays')
     headers, data = result
-    copied, used = [], set()
-    for header in headers:
-        if any(type(x) is not int for x in (header.stage_id, header.contact_data_offset, header.num_contact_data)):
-            raise ValueError('public contact stage/slice fields must be integers')
-        start, count = header.contact_data_offset, header.num_contact_data
-        if int(header.stage_id) != stage_id or start < 0 or count < 0 or start+count > len(data):
-            raise ValueError('stale stage or invalid public contact slice: '+repr((header.stage_id, start, count, len(data))))
-        indices = set(range(start, start+count))
-        if used.intersection(indices):
+    raw = np.empty((len(headers),13), dtype=np.uint64)
+    points = np.empty((len(data),3), dtype=np.float32)
+    impulses = np.empty_like(points)
+    used = bytearray(len(data))
+    for i,h in enumerate(headers):
+        start, count = h.contact_data_offset, h.num_contact_data
+        if (any(type(x) is not int for x in (h.stage_id,start,count)) or h.stage_id != stage_id
+                or start < 0 or count < 0 or start+count > len(data)):
+            raise ValueError('stale stage or invalid public contact slice')
+        if any(used[start:start+count]):
             raise ValueError('overlapping public contact slices')
-        used.update(indices)
-        row = {'stageId': int(header.stage_id), 'eventCode': int(header.type),
-               'eventName': header.type.name, 'offset': start, 'count': count,
-               'proto0': int(header.proto_index0), 'proto1': int(header.proto_index1), 'points': []}
-        for side in ('0', '1'):
-            for kind in ('actor', 'collider'):
-                value = getattr(header, kind+side)
-                row[kind+side+'Id'] = _contact_u64(value)
-                path = decode_path(value)
-                if not isinstance(path, str) or not path.startswith('/'):
-                    raise ValueError('contact ID has no real USD path')
-                row[kind+side] = path
-        for index in range(start, start+count):
-            point = data[index]
-            row['points'].append({'positionWorldM': _contact_vector(point.position, 3),
-                'normal': _contact_vector(point.normal, 3), 'impulseNative': _contact_vector(point.impulse, 3),
-                'separationM': _contact_vector([point.separation], 1)[0],
-                'faceIndex0': int(point.face_index0), 'faceIndex1': int(point.face_index1),
-                'material0Id': _contact_u64(int(point.material0), True), 'material1Id': _contact_u64(int(point.material1), True)})
-        copied.append(row)
-    if len(used) != len(data):
+        used[start:start+count] = bytes([1])*count
+        ids = tuple(_contact_u64(x) for x in (h.actor0,h.actor1,h.collider0,h.collider1))
+        raw[i] = (int(h.type), *ids, int(h.proto_index0), int(h.proto_index1), start, count,
+                  *(path_index(value) for value in ids))
+    if 0 in used:
         raise ValueError('public contact data not covered by header slices')
-    return {'observedTupleArity': 2, 'headerCount': len(copied), 'dataCount': len(data), 'headers': copied}
-
-
-def _native_contact_arrays(copied, actor_paths):
-    path_indices = {path: index for index, path in enumerate(actor_paths)}
-    headers = np.empty((copied['headerCount'], 13), dtype=np.uint64)
-    points, impulses = np.empty((copied['dataCount'], 3), dtype=np.float32), np.empty((copied['dataCount'], 3), dtype=np.float32)
-    for index, row in enumerate(copied['headers']):
-        headers[index] = [row['eventCode'], int(row['actor0Id']), int(row['actor1Id']),
-            int(row['collider0Id']), int(row['collider1Id']), row['proto0'], row['proto1'], row['offset'], row['count'],
-            *[path_indices[row[key]] for key in ('actor0','actor1','collider0','collider1')]]
-        for offset, value in enumerate(row['points'], row['offset']):
-            points[offset], impulses[offset] = value['positionWorldM'], value['impulseNative']
-    return {'headers': headers, 'points': points, 'impulses': impulses}
+    for i,point in enumerate(data):
+        points[i] = _contact_vector(point.position,3)
+        impulses[i] = _contact_vector(point.impulse,3)
+        _contact_vector(point.normal,3)
+        _contact_vector((point.separation,),1)
+        int(point.face_index0); int(point.face_index1)
+        _contact_u64(int(point.material0), True)
+        _contact_u64(int(point.material1), True)
+    return {'headers':raw, 'points':points, 'impulses':impulses}
 
 
 def _physical_plain(value):
@@ -1609,14 +1600,52 @@ def _verify_native_camera(stage, spec, control_rate, *, recording=True):
         raise ValueError('frozen camera pose differs from its actual native transform')
 
 
+def capture_frames(environments):
+    """Render once for all pending sensors on one stage at the same physical time."""
+    import omni.replicator.core as rep
+    if len(environments) > 1:
+        clocks = [env._clock() for env in environments]
+        if any((clock['stageId'], clock['simulationTime']) !=
+               (clocks[0]['stageId'], clocks[0]['simulationTime']) for clock in clocks[1:]):
+            raise ValueError('batch cameras must share the active stage and physical clock')
+        products = [(resource['product'], resource.get('tileIndex')) for env in environments for name, resource in env.camera_resources.items()
+                    if name not in env.camera_failures]
+        paths = [env.camera_specs[name]['primPath'] for env in environments for name in env.camera_resources
+                 if name not in env.camera_failures]
+        if len(set(products)) != len(products) or len(set(paths)) != len(paths):
+            raise ValueError('batch camera prims and render products must be independent')
+    results = [None] * len(environments)
+    pending = [(i, env._capture_at_current_tick()) for i, env in enumerate(environments)]
+    with ExitStack() as cleanup:
+        for _, capture in pending:
+            cleanup.callback(capture.close)
+        while pending:
+            waiting = []
+            for i, capture in pending:
+                try:
+                    next(capture)
+                except StopIteration as done:
+                    results[i] = done.value
+                else:
+                    waiting.append((i, capture))
+            pending = waiting
+            if pending:
+                with measure('render'):
+                    rep.orchestrator.step(delta_time=0., pause_timeline=False, wait_for_render=True)
+    return results
+
+
 class Environment:
     """One trusted native stage and clock; generated programs only submit named commands."""
     def __init__(self, compiled, world, directory, progress, camera=None, record=True, task=None,
                  source_directory=None, episode_id=None, rubric_session=None, measurement_spec=None,
-                 *, _discover=False, cameras=None):
+                 *, _discover=False, cameras=None, png_compression_level=6):
         from runtime.robot import NATIVE_IO_SCHEMA, native_clock
         if compiled.get('io', {}).get('schema') != NATIVE_IO_SCHEMA:
             raise ValueError('this worker requires a frozen native I/O package; legacy packages use their frozen worker')
+        if type(png_compression_level) is not int or not 0 <= png_compression_level <= 9:
+            raise ValueError('PNG compression level must be an integer from 0 to 9')
+        self.png_compression_level = png_compression_level
         self.compiled, self.world = deepcopy(compiled), world
         self.source_directory = Path(source_directory or directory).resolve()
         self.directory, self.progress, self.task = Path(directory), progress, task
@@ -1629,9 +1658,11 @@ class Environment:
         self._operation_lock = threading.Lock()
         self.native_articulations, self.native_bodies, self.native_port_bindings = {}, {}, {}
         self.active_targets, self._stream_cache, self._particle_cache, self._contact_cache = {}, {}, {}, {}
+        self._joint_readers = {}
         self.steps, self.frames, self.camera_epoch = 0, [], 0
         self.camera_resources, self.camera_failures, self.latest_camera_frames = {}, {}, {}
         self.sensor_directory = self.directory/'policy-sensors'
+        self._published_frames = {}
         self.recording = deepcopy(task.recording) if task is not None else {'cameras': [], 'primaryCameraId': None}
         if cameras is not None and (record or camera is not None or not isinstance(cameras, dict) or not cameras):
             raise ValueError('batch cameras require an explicit non-recording camera selection')
@@ -1656,7 +1687,7 @@ class Environment:
                                 codec='libx264', quality=7, macro_block_size=1)
                         except Exception as exc:
                             self._disable_optional_camera(name, exc)
-                self.recorder = Recorder(self.directory, io=self.io, recording=self.recording,
+                self.recorder = Recorder(self.directory, io=self.io, recording=self.recording, pack_small_arrays=True,
                     task=asdict(task) if task is not None else None)
             self.capture_frame()
             if self.recorder:
@@ -1675,6 +1706,8 @@ class Environment:
             raise
 
     def _native_articulation(self, path):
+        if path in self.native_articulations:
+            return path, self.native_articulations[path]
         from pxr import Usd, UsdPhysics
         from isaacsim.core.experimental.prims import Articulation
         prim = self.stage.GetPrimAtPath(path)
@@ -1727,6 +1760,11 @@ class Environment:
             self.camera_spec = deepcopy(self.camera_specs[self.primary_camera_id])
         self.camera_epoch += 1
         self.native_contact_paths = self._enable_native_contact_reports()
+        self._contact_indices = {}
+        self._contact_path_indices = {p:i for i,p in enumerate(self.native_contact_paths)}
+        body_paths = []
+        self._rigid_view = None
+        self._body_indices = {}
         with wp.ScopedDevice('cpu'), use_backend('usd', raise_on_unsupported=True, raise_on_fallback=True):
             for name, spec in [*self.io['ports'].items(), *self.io['streams'].items()]:
                 source = spec.get('source', {})
@@ -1737,7 +1775,16 @@ class Environment:
                 elif reader in ('rigid_pose', 'rigid_velocity'):
                     if not isinstance(target, str) or not self.stage.GetPrimAtPath(target):
                         raise ValueError('native rigid-body path is absent: '+str(target))
-                    self.native_bodies[target] = RigidPrim(target, reset_xform_op_properties=False)
+                    if target not in body_paths:
+                        body_paths.append(target)
+            if body_paths:
+                view = RigidPrim(body_paths, reset_xform_op_properties=False)
+                actual_paths = list(view.paths)
+                if len(actual_paths) != len(body_paths) or set(actual_paths) != set(body_paths):
+                    raise ValueError('native rigid view differs from the frozen body paths')
+                self._rigid_view = view
+                self._body_indices = {p:i for i,p in enumerate(actual_paths)}
+                self.native_bodies.update(dict.fromkeys(actual_paths,view))
             if self.camera_specs:
                 from isaacsim.sensors.experimental.rtx import CameraSensor, RtxCamera
                 import omni.replicator.core as rep
@@ -1758,7 +1805,7 @@ class Environment:
             self.initialization['mdl'] = material_rendering
         with use_backend('tensor', raise_on_unsupported=True, raise_on_fallback=True):
             if any(not view.is_physics_tensor_entity_valid() for view in
-                   [*self.native_articulations.values(), *self.native_bodies.values()]):
+                   [*self.native_articulations.values(), *([self._rigid_view] if self._rigid_view is not None else [])]):
                 raise ValueError('native tensor handle is not available')
             verified = self._discover_io()
         if not discover and verified != self.io:
@@ -1780,6 +1827,7 @@ class Environment:
     def _enable_native_contact_reports(self):
         from pxr import PhysxSchema, PhysicsSchemaTools, Usd, UsdPhysics
         actors = set()
+        frozen_paths = None
         for declaration in self.io['streams'].values():
             source = declaration.get('source', {})
             if source.get('reader') != 'contact_report':
@@ -1790,15 +1838,28 @@ class Environment:
                     or not self.stage.GetPrimAtPath(source['path']).IsA(UsdPhysics.Scene)):
                 raise ValueError('contact report requires one real physics scene, explicit rigid actors and a raw field')
             actors.update(source['actors'])
+            if 'actorPaths' in declaration:
+                paths = declaration['actorPaths']
+                if (not isinstance(paths, list) or any(not isinstance(path, str) for path in paths)
+                        or len(paths) != len(set(paths)) or frozen_paths is not None and paths != frozen_paths):
+                    raise ValueError('frozen contact actor tables must agree and contain unique paths')
+                frozen_paths = paths
         for path in actors:
             prim = self.stage.GetPrimAtPath(path)
             if not prim or not prim.HasAPI(UsdPhysics.RigidBodyAPI):
                 raise ValueError('native contact reporter is not a real rigid actor: '+path)
             PhysxSchema.PhysxContactReportAPI.Apply(prim).CreateThresholdAttr(0.)
-        return sorted(str(prim.GetPath()) for prim in Usd.PrimRange.Stage(self.stage, Usd.TraverseInstanceProxies())
+        discovered = sorted(str(prim.GetPath()) for prim in Usd.PrimRange.Stage(self.stage, Usd.TraverseInstanceProxies())
             if prim.HasAPI(UsdPhysics.RigidBodyAPI) or prim.HasAPI(UsdPhysics.CollisionAPI)) if actors else []
+        if frozen_paths is None:
+            return discovered
+        retained = set(frozen_paths)
+        if not retained.issubset(discovered):
+            raise ValueError('frozen contact actor is absent from the native stage')
+        return [*frozen_paths, *(path for path in discovered if path not in retained)]
 
     def _discover_io(self):
+        self._joint_readers = {}
         from runtime.robot import native_values, validate_native_ports
         verified = {'schema': self.io['schema'], 'clock': deepcopy(self.io['clock']), 'ports': {}, 'streams': {}}
         for name, declaration in self.io['ports'].items():
@@ -1914,13 +1975,22 @@ class Environment:
         if reader in joint_getters:
             if set(source) != {'reader', 'path', 'joints'}:
                 raise ValueError('native joint reader needs only path and actual ordered joints')
-            root, art = self._native_articulation(source['path'])
-            source['path'] = root
             joints = source['joints']
-            if not isinstance(joints, list) or not joints or len(joints) != len(set(joints)) or any(j not in art.dof_names for j in joints):
+            if not isinstance(joints, list) or not joints or not all(isinstance(j, str) for j in joints):
                 raise ValueError('native reader joint selection is invalid')
-            indices = [list(art.dof_names).index(joint) for joint in joints]
-            return _native_array(getattr(art, joint_getters[reader])(dof_indices=indices), reader)[0]
+            key = reader, source['path'], tuple(joints)
+            cache = self._joint_readers
+            binding = cache.get(key)
+            if binding is None:
+                root, art = self._native_articulation(source['path'])
+                names = list(art.dof_names)
+                if len(joints) != len(set(joints)) or any(j not in names for j in joints):
+                    raise ValueError('native reader joint selection is invalid')
+                binding = (getattr(art, joint_getters[reader]), [names.index(j) for j in joints])
+                source['path'] = root
+                cache[reader, root, tuple(joints)] = binding
+            getter, indices = binding
+            return _native_array(getter(dof_indices=indices), reader)[0]
         if reader in ('root_pose', 'root_velocity', 'rigid_pose', 'rigid_velocity'):
             if set(source) != {'reader', 'path'}:
                 raise ValueError('native pose/velocity reader needs an exact prim path')
@@ -1929,7 +1999,8 @@ class Environment:
                 source['path'] = root
             else:
                 view = self.native_bodies[source['path']]
-            parts = view.get_world_poses() if reader.endswith('pose') else view.get_velocities()
+            selection = {'indices':[self._body_indices[source['path']]]} if reader.startswith('rigid_') else {}
+            parts = view.get_world_poses(**selection) if reader.endswith('pose') else view.get_velocities(**selection)
             values = [_native_array(value, reader)[0] for value in parts]
             return np.concatenate(values)
         if reader == 'particle_state':
@@ -1938,22 +2009,26 @@ class Environment:
             return self._read_contact_report(source, cache=cache['contacts'] if cache is not None else None)
         raise ValueError('unsupported native read-only primitive: '+reader)
 
+    def _contact_index(self, value, schema):
+        if value not in self._contact_indices:
+            path = str(schema.intToSdfPath(value))
+            if path not in self._contact_path_indices or int(schema.sdfPathToInt(path)) != value:
+                raise ValueError('contact identity is outside the frozen actual actor/collider map')
+            self._contact_indices[value] = self._contact_path_indices[path]
+        return self._contact_indices[value]
+
     def _read_contact_report(self, source, *, cache=None):
         import omni.physx
         from pxr import PhysicsSchemaTools
         clock = self._clock()
         cache = self._contact_cache if cache is None else cache
         if cache.get('clock') != clock:
-            copied = _copy_public_contacts(omni.physx.get_physx_simulation_interface().get_contact_report(),
-                self.stage_id, lambda value: str(PhysicsSchemaTools.intToSdfPath(value)))
-            for row in copied['headers']:
-                for key in ('actor0','actor1','collider0','collider1'):
-                    if row[key] not in self.native_contact_paths or int(PhysicsSchemaTools.sdfPathToInt(row[key])) != int(row[key+'Id']):
-                        raise ValueError('native contact identity is outside the frozen actual actor/collider map')
+            result = omni.physx.get_physx_simulation_interface().get_contact_report()
+            arrays = _native_contact_arrays(result,self.stage_id,lambda v:self._contact_index(v,PhysicsSchemaTools))
             if self._clock() != clock:
                 raise ValueError('native contact read advanced the physical clock')
             cache.clear()
-            cache.update(clock=clock, **_native_contact_arrays(copied, self.native_contact_paths))
+            cache.update(clock=clock, **arrays)
         return cache[source['field']].copy()
 
     def _read_particles(self, source, *, cache=None):
@@ -2045,12 +2120,44 @@ class Environment:
         return self._simulation_time-self.time_origin
 
     def observe(self, task=None, truth=False):
-        if not truth and self.recorder is not None and self.recorder.committed_observation is not None:
-            return deepcopy(self.recorder.committed_observation)
+        if not truth and self.recorder is not None:
+            observation = self.recorder.committed_observation
+            if observation is not None:return observation
         return self._observe_raw(task, truth)
 
+    def _batch_rigid_samples(self, step, truth, fresh):
+        view = getattr(self,'_rigid_view',None)
+        if view is None:
+            return {}
+        groups = {}
+        for name,spec in self.io['streams'].items():
+            source = spec['source']
+            reader = source['reader']
+            if reader not in ('rigid_pose','rigid_velocity') or not truth and not spec['visibleToPolicy']:
+                continue
+            if not fresh and (step % (self.physics_rate//spec['rateHz'])
+                              or self._stream_cache.get(name,{}).get('step') == step):
+                continue
+            groups.setdefault(reader,{})[source['path']] = self._body_indices[source['path']]
+        samples = {}
+        for reader,paths in groups.items():
+            if len(paths) < 2:
+                continue
+            getter = view.get_world_poses if reader == 'rigid_pose' else view.get_velocities
+            try:
+                parts = [_native_array(part,reader) for part in getter(indices=list(paths.values()))]
+                values = np.concatenate(parts,axis=1)
+                if len(values) != len(paths):
+                    raise ValueError('native rigid batch size differs')
+            except (ValueError,RuntimeError):
+                # Individual reads retain per-stream optional failure and required-error semantics.
+                continue
+            for path,value in zip(paths,values,strict=True):
+                samples[reader,path] = value
+        return samples
+
     @measure('stateRead')
-    def _observe_raw(self, task=None, truth=False, *, fresh=False):
+    def _observe_raw(self, task=None, truth=False, *, fresh=False, substep=False):
         if self._closed:
             state = deepcopy(self._closed_state)
             if state is None:
@@ -2064,6 +2171,7 @@ class Environment:
         values, statuses = {}, {}
         read_cache = {'particles': {}, 'contacts': {}} if fresh else None
         with use_backend('tensor', raise_on_unsupported=True, raise_on_fallback=True):
+            batch = self._batch_rigid_samples(clock['physicsStep'], truth, fresh)
             for name, spec in self.io['streams'].items():
                 if not truth and not spec['visibleToPolicy']:
                     continue
@@ -2072,7 +2180,9 @@ class Environment:
                 due = fresh or clock['physicsStep'] % period == 0 and (cached is None or cached['step'] != clock['physicsStep'])
                 if due:
                     try:
-                        value = self._read_source(spec['source'], cache=read_cache)
+                        source = spec['source']
+                        value = batch.get((source['reader'],source.get('path')))
+                        if value is None:value = self._read_source(source, cache=read_cache)
                         if str(value.dtype) != spec['dtype'] or len(value.shape) != len(spec['shape']) or any(
                                 expected is not None and actual != expected for actual, expected in zip(value.shape, spec['shape'])):
                             raise ValueError('native stream shape/dtype changed')
@@ -2085,6 +2195,8 @@ class Environment:
                         cached = {'status': 'unavailable', 'reason': type(exc).__name__+': '+str(exc), 'step': clock['physicsStep']}
                         if not fresh:
                             self._stream_cache[name] = cached
+                if substep and (spec['rateHz'] <= self.control_rate or clock['physicsStep'] % period):
+                    continue  # Keep the native sampling cache current, project only due physical streams.
                 if cached is None or cached.get('status') == 'unavailable':
                     reason = cached['reason'] if cached is not None else 'no native sample at the declared sampling phase'
                     if spec['required']:
@@ -2105,23 +2217,27 @@ class Environment:
     def export_state(self):
         return self._observe_raw(truth=True, fresh=True)
 
-    def _write_ports(self, commands, *, instantaneous_only=False):
-        setters = {'joint_position': 'set_dof_position_targets', 'joint_velocity': 'set_dof_velocity_targets',
-                   'joint_effort': 'set_dof_efforts'}
+    def _write_ports(self, commands):
+        from runtime.batched_joints import write_verified
+        groups = {}
+        for name in commands:
+            spec = self.io['ports'][name]
+            key = (spec['source']['path'], spec['source']['primitive'], spec['dtype'])
+            groups.setdefault(key, []).append(name)
         executed = {}
-        for name, value in commands.items():
-            spec, binding = self.io['ports'][name], self.native_port_bindings[name]
-            if instantaneous_only and spec['persistence'] == 'persistent':
-                continue
-            array = np.asarray(value, dtype=spec['dtype']).reshape(1, -1)
-            getattr(binding['articulation'], setters[spec['source']['primitive']])(array, dof_indices=binding['indices'])
-            actual = self._port_read(name)
-            if not np.array_equal(actual, array[0]):
-                raise ValueError('native actuator target readback differs from the submitted command: '+name)
-            executed[name] = actual.tolist()
-            if spec['persistence'] == 'persistent':
-                self.active_targets[name] = actual.tolist()
-        return executed
+        for (_, primitive, dtype), names in groups.items():
+            articulation = self.native_port_bindings[names[0]]['articulation']
+            indices = [index for name in names for index in self.native_port_bindings[name]['indices']]
+            submitted = np.asarray([v for name in names for v in commands[name]], dtype=dtype).reshape(1,-1)
+            actual = write_verified(articulation, primitive, indices, submitted, label=','.join(names))
+            offset = 0
+            for name in names:
+                end = offset+len(self.native_port_bindings[name]['indices'])
+                executed[name] = actual[0,offset:end].tolist()
+                if self.io['ports'][name]['persistence'] == 'persistent':
+                    self.active_targets[name] = list(executed[name])
+                offset = end
+        return {name:executed[name] for name in commands}
 
     def step(self, action, seconds=None):
         from runtime.robot import native_control_action, native_control_cycles
@@ -2136,6 +2252,8 @@ class Environment:
             commands = native_control_action(action, self.io, self.active_targets)
             from isaacsim.core.simulation_manager import SimulationManager as Sim
             from isaacsim.core.experimental.utils.backend import use_backend
+            instantaneous = {name:value for name,value in commands.items() if self.io['ports'][name]['persistence'] != 'persistent'}
+            periods = {self.physics_rate//spec['rateHz'] for spec in self.io['streams'].values()}
             for _ in range(cycles):
                 if self.episode_done:
                     break
@@ -2144,24 +2262,29 @@ class Environment:
                 with use_backend('tensor', raise_on_unsupported=True, raise_on_fallback=True):
                     native_attempted = True
                     executed = self._write_ports(commands)
+                held_cameras = None
                 for tick in range(self.substeps):
-                    if tick:
+                    if tick and instantaneous:
                         with use_backend('tensor', raise_on_unsupported=True, raise_on_fallback=True):
-                            self._write_ports(commands, instantaneous_only=True)
+                            self._write_ports(instantaneous)
                     with measure('physicsStep'):
                         Sim.step(steps=1, update_fabric=False)
                     actual = self._clock()
                     if actual['physicsStep'] != previous['physicsStep']+1 or abs(actual['simulationTime']-previous['simulationTime']-1/self.physics_rate) > 1e-7:
                         raise RuntimeError('native step did not advance exactly one frozen physical tick')
                     self.steps = actual['physicsStep']
+                    # Only ticks within two tolerances can match a frame accepted at this tick.
+                    cutoff = actual['simulationTime'] - 2e-7
+                    while self._sample_times and next(iter(self._sample_times)) < cutoff:
+                        del self._sample_times[next(iter(self._sample_times))]
                     self._sample_times[actual['simulationTime']] = self.steps
                     self._particle_cache.clear()
                     self._contact_cache.clear()
-                    sample = self._observe_raw(truth=True)
-                    selected = {name for name, spec in self.io['streams'].items() if spec['rateHz'] > self.control_rate
-                        and actual['physicsStep'] % (self.physics_rate//spec['rateHz']) == 0}
-                    samples.append({**sample, 'streams': {name: value for name, value in sample['streams'].items() if name in selected},
-                        'streamStatus': {name: value for name, value in sample['streamStatus'].items() if name in selected}})
+                    if any(self.steps % period == 0 for period in periods):
+                        samples.append(self._observe_raw(truth=True, substep=True))
+                    else:
+                        if held_cameras is None:held_cameras = deepcopy(self.latest_camera_frames)
+                        samples.append({**actual, 'streams':{}, 'streamStatus':{}, 'cameraFrames':held_cameras})
                     previous = actual
                 self.capture_frame()
                 after, truth_after = self._observe_raw(self.task), self._observe_raw(truth=True)
@@ -2222,18 +2345,15 @@ class Environment:
             raise ValueError('native camera state and physical clock differ')
 
     def _publish_policy_frames(self):
-        if self.recorder is None or self.recorder.failed or self.recorder.committed_observation is None:
+        if self.recorder is None or self.recorder.failed:
             return
-        from runtime.records import array_references, read_array
+        from runtime.records import array_references, read_array, expose_array
         observation = self.recorder.committed_observation
+        if observation is None:return
         for reference in array_references(observation):
             array = read_array(self.directory, reference)
             del array
-            relative = Path(reference['ref'])
-            source, target = self.directory/relative, self.sensor_directory/relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                os.link(source, target)
+            expose_array(self.directory, self.sensor_directory, reference, link=True)
             array = read_array(self.sensor_directory, reference)
             del array
         for name, frame in observation.get('cameraFrames', {}).items():
@@ -2242,15 +2362,30 @@ class Environment:
             relative = Path(frame['path'])
             source = self.directory/relative
             if (relative.is_absolute() or '..' in relative.parts or relative.parts[:2] != ('frames', name)
-                    or source.is_symlink() or not source.resolve().is_relative_to(self.directory.resolve())
-                    or _digest(source) != frame['sha256']):
+                    or source.resolve() != self.directory.resolve()/relative):
                 raise ValueError('policy sensor source leaves its frozen camera or changed')
             target = self.sensor_directory/relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if not target.exists():
-                os.link(source, target)
-            elif target.is_symlink() or _digest(target) != frame['sha256']:
+            if target.resolve() != self.directory.resolve()/self.sensor_directory.relative_to(self.directory)/relative:
                 raise ValueError('policy sensor publication changed')
+            target.parent.mkdir(parents=True, exist_ok=True)
+            observed = _frame_identity(source)
+            existed = target.exists()
+            if existed and _frame_identity(target) != observed:
+                raise ValueError('policy sensor publication changed')
+            witness = (relative, frame['sha256'], observed)
+            if not existed or self._published_frames.get(name) != witness:
+                if _digest(source) != frame['sha256'] or _frame_identity(source) != observed:
+                    raise ValueError('policy sensor frame changed during publication')
+                if not existed:
+                    os.link(source, target)
+                    linked = _frame_identity(source)
+                    if linked[:-1] != observed[:-1]:
+                        raise ValueError('policy sensor frame changed while linking')
+                    observed = linked  # A new hard link changes ctime.
+                if _frame_identity(target) != observed:
+                    raise ValueError('policy sensor publication changed')
+                self._published_frames[name] = (relative, frame['sha256'], observed)
+
 
     def close(self, reason='completed'):
         if self._closed:
@@ -2269,8 +2404,11 @@ class Environment:
                 if primary is None: primary = exc
                 else: primary.add_note('native close: '+repr(exc))
         self.stage, self._closed = None, True
+        if hasattr(self, '_joint_readers'):
+            self._joint_readers.clear()
         self.native_articulations.clear()
         self.native_bodies.clear()
+        self._rigid_view = None
         try:
             if self.sensor_directory.exists():
                 import shutil
@@ -2316,10 +2454,45 @@ class Environment:
         self.latest_camera_frames[camera_id] = {'cameraId': camera_id, 'status': 'unavailable', 'reason': reason}
 
 
-    def capture_frame(self):
+    def _save_camera_batch(self, samples):
+        # The SDK stays on the simulation thread. Workers own only detached CPU pixels.
         from PIL import Image
+        def write_png(sample):
+            frame, rgb, _ = sample
+            target = self.directory/frame['path']
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with BytesIO() as encoded:
+                Image.fromarray(rgb).save(encoded, format='PNG',compress_level=getattr(self,'png_compression_level',6))
+                with encoded.getbuffer() as data, target.open('wb') as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    return hashlib.sha256(data).hexdigest()
+
+        with ExitStack() as scope:
+            if len(samples) > 1:
+                pool = scope.enter_context(ThreadPoolExecutor(max_workers=len(samples)))
+                pending = [pool.submit(write_png, sample) for sample in samples]
+            else:
+                pending = []
+            for i, (frame, rgb, reference_key) in enumerate(samples):
+                with measure('imageWrite'):
+                    frame['sha256'] = pending[i].result() if pending else write_png(samples[i])
+                resource = self.camera_resources[frame['cameraId']]
+                if resource.get('writer') is not None:
+                    with measure('videoEncode'):
+                        resource['writer'].append_data(rgb)
+                frame['index'] = len(self.frames)
+                resource['seen'].add(reference_key)
+                resource['frameCount'] += 1
+                self.frames.append(frame)
+                self.latest_camera_frames[frame['cameraId']] = deepcopy(frame)
+
+    def capture_frame(self):
+        return capture_frames([self])[0]
+
+    def _capture_at_current_tick(self):
         from pxr import Usd
-        import omni.replicator.core as rep
         due = [name for name in self.camera_resources if name not in self.camera_failures
                and self.steps % round(self.physics_rate/self.camera_specs[name].get('rateHz', 25)) == 0]
         if not due:
@@ -2337,89 +2510,89 @@ class Environment:
                     self.camera_specs[name] = _write_camera(self.stage, {**spec, 'worldFromCamera': pose.tolist()})
         pending, attempts, rejected, last = set(due), 0, {name: {} for name in due}, {}
         while pending and (deadline is None or time.monotonic() < deadline):
-            with measure('render'):
-                rep.orchestrator.step(delta_time=0., pause_timeline=False, wait_for_render=True)
+            yield
             if deadline is None:
                 # The supervised cold render can compile RTX shaders before frames are ready.
                 deadline = time.monotonic()+90
             if not _same_native_state(self.export_state(), before):
                 raise RuntimeError('pure rendering changed physical state or clock')
             attempts += 1
-            for name in due:
-                if name not in pending:
-                    continue
-                resource, spec = self.camera_resources[name], self.camera_specs[name]
-                try:
-                    a = {key: int(value) for key, value in (resource['reference'].get_data() or {}).items()}
-                    pixels, _ = resource['sensor'].get_data('rgb', out=resource['rgb_out'])
-                    clock = {key: float(value) for key, value in (resource['read_time'].get_data() or {}).items()}
-                    b = {key: int(value) for key, value in (resource['reference'].get_data() or {}).items()}
-                except Exception as exc:
+            ready = []
+            try:
+                for name in due:
+                    if name not in pending:
+                        continue
+                    resource, spec = self.camera_resources[name], self.camera_specs[name]
+                    try:
+                        a = {key: int(value) for key, value in (resource['reference'].get_data() or {}).items()}
+                        if 'tile' in resource:
+                            pixels = resource['tile'].rgb(spec['primPath'], a)
+                        else:
+                            pixels, _ = resource['sensor'].get_data('rgb', out=resource['rgb_out'])
+                        clock = {key: float(value) for key, value in (resource['read_time'].get_data() or {}).items()}
+                        b = {key: int(value) for key, value in (resource['reference'].get_data() or {}).items()}
+                    except Exception as exc:
+                        if not _same_native_state(self.export_state(), before):
+                            raise RuntimeError('sensor reading changed physical state or clock') from exc
+                        if spec.get('required', True):
+                            raise
+                        self.camera_failures[name] = type(exc).__name__+': '+str(exc)
+                        self.latest_camera_frames[name] = {'cameraId': name, 'status': 'unavailable', 'reason': self.camera_failures[name]}
+                        pending.remove(name)
+                        continue
                     if not _same_native_state(self.export_state(), before):
-                        raise RuntimeError('sensor reading changed physical state or clock') from exc
-                    if spec.get('required', True):
-                        raise
-                    self.camera_failures[name] = type(exc).__name__+': '+str(exc)
-                    self.latest_camera_frames[name] = {'cameraId': name, 'status': 'unavailable', 'reason': self.camera_failures[name]}
+                        raise RuntimeError('sensor reading changed physical state or clock')
+                    reference_key = json.dumps(a, sort_keys=True)
+                    own_time = clock.get('simulationTime')
+                    reasons = [label for label, failed in (
+                        ('pixels_missing', pixels is None), ('reference_missing', not a), ('reference_changed', a != b),
+                        ('reference_seen', reference_key in resource['seen']),
+                        ('clock_mismatch', own_time is None or abs(own_time-before['simulationTime']) > 1e-7)) if failed]
+                    last[name] = {'referenceBefore': a, 'referenceAfter': b, 'readSimulationTime': clock, 'rejectedBy': reasons,
+                        'pixelsIsNone': pixels is None,
+                        'pixelsShape': list(pixels.shape) if getattr(pixels, 'shape', None) is not None else None,
+                        'pixelsDtype': str(pixels.dtype) if getattr(pixels, 'dtype', None) is not None else None}
+                    if reasons:
+                        for reason in reasons:
+                            rejected[name][reason] = rejected[name].get(reason, 0)+1
+                        continue
+                    rgb = pixels if 'tile' in resource else pixels.numpy().copy()
+                    width, height = spec.get('resolution', [spec.get('width', WIDTH), spec.get('height', HEIGHT)])
+                    if rgb.shape != (height, width, 3) or rgb.dtype != np.uint8:
+                        rejected[name]['rgb_format'] = rejected[name].get('rgb_format', 0)+1
+                        continue
+                    if not _same_native_state(self.export_state(), before):
+                        raise RuntimeError('pure rendering changed physical state or clock')
+                    matches = [step for sample_time, step in self._sample_times.items() if abs(sample_time-own_time) <= 1e-7]
+                    if matches != [before['physicsStep']]:
+                        raise RuntimeError('frame cannot be paired to the submitted physics step')
+                    frame_index = resource['frameCount']
+                    filename = f'frames/{name}/{frame_index:06d}.png'
+                    frame = {'cameraId': name, 'frameIndex': frame_index,
+                        'sampleId': before['physicsStep'], 'path': filename,
+                        'time': own_time-self.time_origin, 'ownTime': own_time, 'simulationTime': own_time,
+                        'timeOrigin': self.time_origin, 'physicsStep': before['physicsStep'], 'stageId': self.stage_id,
+                        'cameraEpoch': self.camera_epoch, 'renderProduct': resource['product'],
+                        'rawReferenceTime': a, 'readSimulationTime': clock,
+                        'worldFromCamera': _usd_world(self.stage, spec['primPath']).tolist(),
+                        'intrinsics': spec['intrinsics'], 'coordinateSpec': spec['coordinateSpec'],
+                        'cameraScope': spec['scope'], 'cameraPrimPath': spec['primPath'],
+                        'viewMode': spec.get('viewMode', 'full_geometry'),
+                        'hiddenVisualNodeIds': deepcopy(spec.get('hiddenVisualNodeIds', [])),
+                        'visibilityScope': spec.get('visibilityScope', 'camera_framing; occlusion is retained'),
+                        'runtimeGeometry': {'physicsStep': before['physicsStep'],
+                            'source': 'fresh declared native streams and physical clock checked during RGB capture',
+                            'robot_model_alignment_check': 'unverified'}}
+                    if 'tileIndex' in resource:
+                        frame['renderTileIndex'] = resource['tileIndex']
+                    ready.append((frame, rgb, reference_key))
                     pending.remove(name)
-                    continue
-                if not _same_native_state(self.export_state(), before):
-                    raise RuntimeError('sensor reading changed physical state or clock')
-                reference_key = json.dumps(a, sort_keys=True)
-                own_time = clock.get('simulationTime')
-                reasons = [label for label, failed in (
-                    ('pixels_missing', pixels is None), ('reference_missing', not a), ('reference_changed', a != b),
-                    ('reference_seen', reference_key in resource['seen']),
-                    ('clock_mismatch', own_time is None or abs(own_time-before['simulationTime']) > 1e-7)) if failed]
-                last[name] = {'referenceBefore': a, 'referenceAfter': b, 'readSimulationTime': clock, 'rejectedBy': reasons,
-                    'pixelsIsNone': pixels is None,
-                    'pixelsShape': list(pixels.shape) if getattr(pixels, 'shape', None) is not None else None,
-                    'pixelsDtype': str(pixels.dtype) if getattr(pixels, 'dtype', None) is not None else None}
-                if reasons:
-                    for reason in reasons:
-                        rejected[name][reason] = rejected[name].get(reason, 0)+1
-                    continue
-                rgb = pixels.numpy().copy()
-                width, height = spec.get('resolution', [spec.get('width', WIDTH), spec.get('height', HEIGHT)])
-                if rgb.shape != (height, width, 3) or rgb.dtype != np.uint8:
-                    rejected[name]['rgb_format'] = rejected[name].get('rgb_format', 0)+1
-                    continue
-                if not _same_native_state(self.export_state(), before):
-                    raise RuntimeError('pure rendering changed physical state or clock')
-                matches = [step for sample_time, step in self._sample_times.items() if abs(sample_time-own_time) <= 1e-7]
-                if matches != [before['physicsStep']]:
-                    raise RuntimeError('frame cannot be paired to the submitted physics step')
-                frame_index = resource['frameCount']
-                filename = f'frames/{name}/{frame_index:06d}.png'
-                target = self.directory/filename
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with measure('imageWrite'):
-                    Image.fromarray(rgb).save(target)
-                    with target.open('rb') as stream:
-                        os.fsync(stream.fileno())
-                if resource.get('writer') is not None:
-                    with measure('videoEncode'):
-                        resource['writer'].append_data(rgb)
-                frame = {'index': len(self.frames), 'cameraId': name, 'frameIndex': frame_index,
-                    'sampleId': before['physicsStep'], 'path': filename, 'sha256': _digest(target),
-                    'time': own_time-self.time_origin, 'ownTime': own_time, 'simulationTime': own_time,
-                    'timeOrigin': self.time_origin, 'physicsStep': before['physicsStep'], 'stageId': self.stage_id,
-                    'cameraEpoch': self.camera_epoch, 'renderProduct': resource['product'],
-                    'rawReferenceTime': a, 'readSimulationTime': clock,
-                    'worldFromCamera': _usd_world(self.stage, spec['primPath']).tolist(),
-                    'intrinsics': spec['intrinsics'], 'coordinateSpec': spec['coordinateSpec'],
-                    'cameraScope': spec['scope'], 'cameraPrimPath': spec['primPath'],
-                    'viewMode': spec.get('viewMode', 'full_geometry'),
-                    'hiddenVisualNodeIds': deepcopy(spec.get('hiddenVisualNodeIds', [])),
-                    'visibilityScope': spec.get('visibilityScope', 'camera_framing; occlusion is retained'),
-                    'runtimeGeometry': {'physicsStep': before['physicsStep'],
-                        'source': 'fresh declared native streams and physical clock checked during RGB capture',
-                        'robot_model_alignment_check': 'unverified'}}
-                resource['seen'].add(reference_key)
-                resource['frameCount'] += 1
-                self.frames.append(frame)
-                self.latest_camera_frames[name] = deepcopy(frame)
-                pending.remove(name)
+                    if len(ready) == 4:
+                        batch, ready = ready, []
+                        self._save_camera_batch(batch)
+            finally:
+                if ready:
+                    self._save_camera_batch(ready)
         if pending:
             for name in sorted(pending):
                 self.camera_failures[name] = 'no coherent RGB frame at the submitted native physics time'
@@ -2433,6 +2606,7 @@ class Environment:
                 'renderAttempts': attempts, 'rejections': rejected, 'lastAttempt': last})
         if any(self.camera_specs[name].get('required', True) for name in pending):
             raise TimeoutError('required camera did not produce a coherent new frame')
+        if any(name not in self.camera_failures for name in due):first_milestone('firstValidFrames')
         self.latest_camera = deepcopy(self.latest_camera_frames.get(self.primary_camera_id))
         if self.primary_camera_id in self.camera_specs:
             self.camera_spec = deepcopy(self.camera_specs[self.primary_camera_id])
@@ -2506,31 +2680,53 @@ def compile_native_world(world, directory, io_declarations, *, recording_cameras
 
 
 
-def _glb_document(path):
-    raw = Path(path).read_bytes()
-    if len(raw) < 28 or struct.unpack_from('<4sII', raw) != (b'glTF', 2, len(raw)):
+def _glb_parts(stream):
+    size = os.fstat(stream.fileno()).st_size
+    if size < 28 or stream.read(12) != struct.pack('<4sII', b'glTF', 2, size):
         raise ValueError('invalid embedded GLB')
-    offset, document, binary = 12, None, None
-    while offset < len(raw):
-        length, kind = struct.unpack_from('<I4s', raw, offset)
-        if length % 4 or offset+8+length > len(raw):
+    document, span = None, None
+    while stream.tell() < size:
+        header = stream.read(8)
+        if len(header) != 8:
             raise ValueError('invalid GLB chunk')
-        data = raw[offset+8:offset+8+length]
+        length, kind = struct.unpack('<I4s', header)
+        if length % 4 or stream.tell()+length > size:
+            raise ValueError('invalid GLB chunk')
         if kind == b'JSON':
-            document = json.loads(data)
-        elif kind == b'BIN\x00':
-            binary = data
-        offset += 8+length
-    if document is None or binary is None:
+            document = json.loads(stream.read(length))
+        else:
+            if kind == b'BIN\x00':
+                span = (stream.tell(), length)
+            stream.seek(length, os.SEEK_CUR)
+    if document is None or span is None:
         raise ValueError('GLB requires JSON and embedded binary')
+    stream.seek(span[0])
+    return document, span[1]
+
+
+def _glb_document(path, *, mutable=False):
+    with Path(path).open('rb') as stream:
+        document, length = _glb_parts(stream)
+        if mutable:
+            binary = bytearray(length)
+            if stream.readinto(binary) != length:
+                raise ValueError('truncated GLB binary')
+        else:
+            binary = stream.read(length)
+            if len(binary) != length:
+                raise ValueError('truncated GLB binary')
     return document, binary
 
 
 def _write_glb(path, document, binary):
     encoded = json.dumps(document, separators=(',', ':'), allow_nan=False).encode()
     encoded += b' '*(-len(encoded) % 4)
-    Path(path).write_bytes(struct.pack('<4sII', b'glTF', 2, 28+len(encoded)+len(binary))+
-        struct.pack('<I4s', len(encoded), b'JSON')+encoded+struct.pack('<I4s', len(binary), b'BIN\x00')+binary)
+    with Path(path).open('wb') as stream:
+        stream.write(struct.pack('<4sII', b'glTF', 2, 28+len(encoded)+len(binary)))
+        stream.write(struct.pack('<I4s', len(encoded), b'JSON'))
+        stream.write(encoded)
+        stream.write(struct.pack('<I4s', len(binary), b'BIN\x00'))
+        stream.write(binary)
 
 
 def _index_nodes(document, expected_children=None):
@@ -2603,11 +2799,16 @@ def _triangle_signature(triangles):
     return hashlib.sha256(repr(sorted(rows)).encode()).hexdigest()
 
 
-def _native_material(shader):
-    from pxr import UsdShade
+def _native_shader_asset(shader):
     asset = shader.GetPrim().GetAttribute('info:mdl:sourceAsset').Get()
     if asset is None or shader.GetPrim().GetAttribute('info:mdl:sourceAsset:subIdentifier').Get() != 'OmniPBR':
         raise ValueError('unsupported native material shader')
+    return asset
+
+
+def _native_material(shader):
+    from pxr import UsdShade
+    asset = _native_shader_asset(shader)
     mdl = Path(asset.resolvedPath or asset.path)
     if _digest(mdl) != 'd384fc800f120e3cad1b7ca8837f9c554f9c34343d194813fca27caa493001f2':
         raise ValueError('locked native MDL source changed')
@@ -2754,13 +2955,60 @@ def _derive_preview_normal(document, binary, original_index, source_data, origin
     return len(document['textures'])-1, provenance
 
 
-def _recover_material(stage, material, target, document, binary):
-    from PIL import Image
+_PREVIEW_MAPS = [('diffuseColor', 'rgb', 'sRGB', 'baseColorTexture'), ('opacity', 'a', 'sRGB', 'baseColorTexture'),
+                 ('roughness', 'g', 'raw', 'metallicRoughnessTexture'), ('metallic', 'b', 'raw', 'metallicRoughnessTexture'),
+                 ('normal', 'rgb', 'raw', 'normalTexture'), ('occlusion', 'r', 'raw', 'occlusionTexture'),
+                 ('emissiveColor', 'rgb', 'sRGB', 'emissiveTexture')]
+
+
+def _surface_shader(material):
     from pxr import UsdShade
     outputs = [output.GetConnectedSource() for output in material.GetSurfaceOutputs() if output.GetConnectedSource()]
     if len(outputs) != 1:
         raise ValueError('ambiguous effective material surface')
     shader = UsdShade.Shader(outputs[0][0].GetPrim())
+    return shader
+
+
+def _check_preview_materials(stage):
+    from pxr import Usd, UsdGeom, UsdShade
+    seen = set()
+    for prim in Usd.PrimRange.Stage(stage,Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Mesh):
+            continue
+        imageable = UsdGeom.Imageable(prim)
+        if (imageable.ComputePurpose() not in (UsdGeom.Tokens.default_,UsdGeom.Tokens.render)
+                or imageable.ComputeVisibility() == UsdGeom.Tokens.invisible):
+            continue
+        subsets = [child for child in prim.GetChildren() if child.IsA(UsdGeom.Subset)]
+        for part in subsets or [prim]:
+            material, _ = UsdShade.MaterialBindingAPI(part).ComputeBoundMaterial()
+            if not material or material.GetPath() in seen:
+                continue
+            seen.add(material.GetPath())
+            shader = _surface_shader(material)
+            if shader.GetIdAttr().Get() != 'UsdPreviewSurface':
+                _native_shader_asset(shader)
+                continue
+            for name,channel,_,_ in _PREVIEW_MAPS:
+                attr = shader.GetInput(name)
+                if attr and attr.GetRawConnectedSourcePaths():
+                    _, connection = _resolved_shader_input(shader,name)
+                    if connection:
+                        _texture_shader(connection,channel)
+
+
+def _texture_shader(connection, channel):
+    from pxr import UsdShade
+    texture = UsdShade.Shader(connection.GetPrim())
+    if connection.GetBaseName() != channel or texture.GetIdAttr().Get() != 'UsdUVTexture':
+        raise ValueError('unsupported effective texture connection')
+    return texture
+
+
+def _recover_material(stage, material, target, document, binary):
+    from PIL import Image
+    shader = _surface_shader(material)
     native = shader.GetIdAttr().Get() != 'UsdPreviewSurface'
     if native:
         source = _native_material(shader)
@@ -2777,18 +3025,12 @@ def _recover_material(stage, material, target, document, binary):
         opacity_image_transparent = False
         normal_strength = None
         normal_derivation = None
-        specs = [('diffuseColor', 'rgb', 'sRGB', 'baseColorTexture'), ('opacity', 'a', 'sRGB', 'baseColorTexture'),
-                 ('roughness', 'g', 'raw', 'metallicRoughnessTexture'), ('metallic', 'b', 'raw', 'metallicRoughnessTexture'),
-                 ('normal', 'rgb', 'raw', 'normalTexture'), ('occlusion', 'r', 'raw', 'occlusionTexture'),
-                 ('emissiveColor', 'rgb', 'sRGB', 'emissiveTexture')]
-        for name, channel, color_space, exported_name in specs:
+        for name, channel, color_space, exported_name in _PREVIEW_MAPS:
             input_ = shader.GetInput(name)
             connected = (resolved[name] if name in resolved else _resolved_shader_input(shader, name))[1] if input_ else None
             if not connected:
                 continue
-            texture = UsdShade.Shader(connected.GetPrim())
-            if connected.GetBaseName() != channel or texture.GetIdAttr().Get() != 'UsdUVTexture':
-                raise ValueError('unsupported effective texture connection')
+            texture = _texture_shader(connected, channel)
             texture_space, space_output = _resolved_shader_input(texture, 'sourceColorSpace')
             if space_output is not None or texture_space not in (('raw', 'sRGB', 'auto') if name == 'normal' else (color_space, 'auto')):
                 raise ValueError('unsupported effective texture connection: sourceColorSpace')
@@ -3067,12 +3309,14 @@ def _preview_material_source(stage, prim, material_index, document, binary, prim
 @measure('glbBuild')
 def export_preview(usd_path, path, bindings):
     """Official conversion plus source-bound, geometry-verified material factors."""
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+    usd_path, path = Path(usd_path), Path(path)
+    with measure('previewMaterialPreflight'):
+        _check_preview_materials(Usd.Stage.Open(str(usd_path)))
     import isaacsim.core.experimental.utils.app as app_utils
     from isaacsim.core.rendering_manager import RenderingManager as Render
-    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
     app_utils.enable_extension('omni.kit.asset_converter', enabled=True)
     import omni.kit.asset_converter as converter
-    usd_path, path = Path(usd_path), Path(path)
     material_rendering = None
     material_audit_path = usd_path.parent/'native-stage-audit.json'
     if material_audit_path.is_file():
@@ -3113,8 +3357,9 @@ def export_preview(usd_path, path, bindings):
         future.cancel()
         raise TimeoutError('official GLB conversion timed out')
     future.result()
-    document, binary = _glb_document(raw)
-    original_binary, binary = binary, bytearray(binary)
+    document, binary = _glb_document(raw, mutable=True)
+    original_length = len(binary)
+    original_digest = hashlib.sha256(binary).digest()
     stage = Usd.Stage.Open(str(conversion_source))
     children = {row['path'].split('/')[2] for row in primitive_geometry['sourcePrimitives']
                 if row['path'].startswith('/World/')}
@@ -3181,13 +3426,19 @@ def export_preview(usd_path, path, bindings):
         error = _pose_error(worlds[paths[link]], TO_GLTF@_usd_world(stage, link))
         if error[0] > .001 or error[1] > .002:
             raise ValueError('preview robot initial joint pose mismatch')
-    if binary[:len(original_binary)] != original_binary:
+    if hashlib.sha256(memoryview(binary)[:original_length]).digest() != original_digest:
         raise ValueError('preview derivation changed original binary geometry/textures')
     _write_glb(path, document, binary)
-    if _glb_document(path)[1] != binary:
-        raise ValueError('preview serialization changed verified binary geometry/textures')
+    with path.open('rb') as stream:
+        _, length = _glb_parts(stream)
+        if length != len(binary):
+            raise ValueError('preview serialization changed binary length')
+        for offset in range(0, length, 1024*1024):
+            part = memoryview(binary)[offset:offset+1024*1024]
+            if stream.read(len(part)) != part:
+                raise ValueError('preview serialization changed verified binary geometry/textures')
     evidence = {'algorithm': 'frozen-usd-effective-materials-v4', 'sourceUsdSha256': before_sha,
-        'rawGlbSha256': _digest(raw), 'previewSha256': _digest(path), 'binaryUnchanged': binary == original_binary,
+        'rawGlbSha256': _digest(raw), 'previewSha256': _digest(path), 'binaryUnchanged': len(binary) == original_length,
         'originalBinaryPreservedAsPrefix': True,
         'visibleMeshes': visible_count, 'bindings': mapped, 'materialSources': material_sources,
         'primitiveGeometry': primitive_geometry,

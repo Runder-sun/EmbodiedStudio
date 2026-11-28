@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+import errno
+import fcntl
+import tempfile
 import base64
 import difflib
 import hashlib
@@ -136,22 +140,62 @@ def _archive_closure(project_id, values, read):
                 inputCount=sum(name.startswith('.trace/inputs/') for name in seen))
 
 
-def freeze_trace(project_directory, trace_ref='generation-trace.jsonl'):
-    """Freeze active aliases once; return the reference, digest and exact captured bytes."""
+def trace_digest(stream):
+    h = hashlib.sha256()
+    for block in iter(lambda:stream.read(1024*1024), b''):
+        h.update(block)
+    return h.hexdigest()
+
+
+def freeze_trace(project_directory, trace_ref='generation-trace.jsonl', *, include_bytes=True):
+    """Freeze a plain independently readable file; legacy callers may request its bytes."""
     root = Path(project_directory).resolve()
-    trace_bytes = _reference(root, trace_ref)
-    trace_hash = hashlib.sha256(trace_bytes).hexdigest()
-    if _reference_path(root, trace_ref) == (root/'generation-trace.jsonl').resolve():
-        trace_ref = 'consumer-reports/traces/'+trace_hash+'.jsonl'
-        frozen = _reference_path(root, trace_ref)
-        frozen.parent.mkdir(parents=True, exist_ok=True)
-        if frozen.exists() and frozen.read_bytes() != trace_bytes:
-            raise ValueError('immutable frozen trace differs')
-        if not frozen.exists():
-            temp = frozen.with_name(frozen.name+'.tmp-'+str(os.getpid()))
-            temp.write_bytes(trace_bytes)
-            os.replace(temp, frozen)
-    return trace_ref, trace_hash, trace_bytes
+    source = _reference_path(root,trace_ref)
+    if source == (root/'generation-trace.jsonl').resolve():
+        directory = root/'consumer-reports/traces'
+        directory.mkdir(parents=True,exist_ok=True)
+        with source.open('rb') as incoming, tempfile.NamedTemporaryFile(dir=directory) as temporary:
+            before = os.fstat(incoming.fileno())
+            h = hashlib.sha256()
+            try:
+                fcntl.ioctl(temporary.fileno(),getattr(fcntl,'FICLONE',0x40049409),incoming.fileno())
+            except OSError as error:
+                if error.errno not in (errno.ENOTTY,errno.EOPNOTSUPP,errno.EXDEV,errno.EINVAL,errno.ENOSYS,errno.EPERM,errno.EACCES):
+                    raise
+                for block in iter(lambda:incoming.read(1024*1024),b''):
+                    temporary.write(block)
+                    h.update(block)
+                temporary.flush()
+                trace_hash = h.hexdigest()
+            else:
+                trace_hash = trace_digest(temporary)
+            after = os.fstat(incoming.fileno())
+            if (before.st_size,before.st_mtime_ns) != (after.st_size,after.st_mtime_ns):
+                raise ValueError('active trace changed during freeze')
+            os.fchmod(temporary.fileno(), stat.S_IMODE(before.st_mode) & 0o666)
+            frozen = directory/(trace_hash+'.jsonl')
+            try:
+                os.link(temporary.name,frozen)
+            except FileExistsError:
+                with frozen.open('rb') as existing:
+                    if frozen.is_symlink() or trace_digest(existing) != trace_hash:
+                        raise ValueError('immutable frozen trace differs')
+        trace_ref = frozen.relative_to(root).as_posix()
+    else:
+        frozen = source
+        with frozen.open('rb') as stream:
+            trace_hash = trace_digest(stream)
+    return trace_ref,trace_hash,frozen.read_bytes() if include_bytes else None
+
+
+def trace_rows(path):
+    h, rows = hashlib.sha256(), []
+    with path.open('rb') as stream:
+        for line in stream:
+            h.update(line)
+            if line.strip():
+                rows.append(json.loads(line.decode('utf8')))
+    return rows,h.hexdigest()
 
 
 _UNRESOLVED_ARRAY_OWNER = object()
@@ -207,7 +251,17 @@ def _array_media(root, value, scope):
             or (scope is not None and not path.is_relative_to(scope/'arrays'))
             or any(part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(root))):
         raise ValueError('array reference outside its project or package scope')
-    data = path.read_bytes()
+    member = re.fullmatch(r'arrays/(block-[a-z0-9_]+)/([0-9]{1,16})-([0-9]{1,4})-([a-f0-9]{64})\.npy', '/'.join(path.parts[-3:]))
+    if member and not path.is_file():
+        block = path.parent.parent/(member[1]+'.bin')
+        length = int(member[3])
+        if block.is_symlink() or not block.is_file() or not 0 < length <= 4096 or member[4] != value['sha256']:
+            raise ValueError('invalid packed array source')
+        with block.open('rb') as stream:
+            stream.seek(int(member[2])); data = stream.read(length)
+        if len(data) != length:raise ValueError('incomplete packed array')
+    else:
+        data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != value['sha256']:
         raise ValueError(f'array reference hash mismatch: {ref}')
 
@@ -318,7 +372,9 @@ def _edit_links(related, start, source_hash, link_map):
     return known
 
 
-def consume(project_directory, generation_id=None, trace_ref='generation-trace.jsonl'):
+def consume(project_directory, generation_id=None, trace_ref='generation-trace.jsonl', *, compact=False):
+    version = 3 if compact else 2
+    schema = f'sceneagent-generation-consumer-v{version}'
     root = Path(project_directory).resolve()
     issues, samples, snapshots = [], [], {}
 
@@ -326,12 +382,18 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
         issues.append(dict(code=code, message=message, eventId=(event or {}).get('eventId'), severity=severity))
 
     try:
-        trace_ref, trace_hash, trace_bytes = freeze_trace(root, trace_ref)
-        rows = [json.loads(line) for line in trace_bytes.decode('utf8').splitlines() if line.strip()]
+        path = _reference_path(root,trace_ref)
+        expected = None
+        if path == (root/'generation-trace.jsonl').resolve():
+            trace_ref, expected, _ = freeze_trace(root,trace_ref,include_bytes=False)
+            path = _reference_path(root,trace_ref)
+        rows,trace_hash = trace_rows(path)
+        if expected is not None and trace_hash != expected:
+            raise ValueError('frozen trace digest changed during consumption')
         if any(not isinstance(row, dict) for row in rows):
             raise ValueError('trace events must be objects')
     except (OSError, ValueError) as error:
-        return dict(schema='sceneagent-generation-consumer-v2', version=2, projectId=root.name, generationId=generation_id,
+        return dict(schema=schema, version=version, projectId=root.name, generationId=generation_id,
                     passed=False, sampleCount=0, editSampleCount=0, toolSampleCount=0,
                     traceRef=trace_ref,
                     coverage={'internalContext': 'unknown'}, issues=[dict(code='trace_unreadable', message=str(error))],
@@ -343,7 +405,7 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
             issue('event_identity', 'Missing, out-of-project or duplicate eventId', row)
         event_map[event_id] = row
     if any(item['code'] == 'event_identity' for item in issues):
-        return dict(schema='sceneagent-generation-consumer-v2', version=2, projectId=root.name, generationId=generation_id,
+        return dict(schema=schema, version=version, projectId=root.name, generationId=generation_id,
                     passed=False, sampleCount=0, editSampleCount=0, toolSampleCount=0, agentTrainingSampleCount=0, diagnosticSampleCount=0,
                     traceRef=trace_ref, traceHash=trace_hash,
                     coverage={'internalContext': 'unknown'}, issues=issues, requestVersions=[], consumedSourceHashes=[], samples=[])
@@ -405,7 +467,7 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
                                 actor=actor, origin=origin, agentTrainingEligible=agent_eligible,
                                 actorProvenance='local_tool_origin_label_not_authentication',
                                 visibleInputRefs=[item['eventId'] for item in inputs], publicInputRefs=[item['eventId'] for item in inputs],
-                                action={'name': call['name'], 'args': call['args']}, returned=returned,
+                                action={'name': call['name'], 'args': call['args']}, **({} if compact else {'returned':returned}),
                                 returnEventId=event['eventId'], outcomeRefs=linked_outcomes(index+1, link_map[call['eventId']] | link_map[event['eventId']], call.get('generationId')),
                                 inputCoverage={'internalContext': 'unknown', 'toolParameters': 'captured', 'returnedContent': 'captured'}))
         elif event_type == 'source_snapshot':
@@ -446,7 +508,7 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
                                 actorProvenance='native_item_link' if native_action else 'source_author_unknown',
                                 nativeActionRef=native_action['eventId'] if native_action else None,
                                 beforeSourceHash=previous, afterSourceHash=source_hash, beforeSourceRef=before_ref, afterSourceRef=ref,
-                                beforeSources=before, afterSources=after, diffs=diffs,
+                                **({} if compact else {'beforeSources':before,'afterSources':after}), diffs=diffs,
                                 visibleInputRefs=explicit_refs or [item['eventId'] for item in native_inputs], publicInputRefs=[item['eventId'] for item in public_inputs],
                                 outcomeRefs=outcomes, inputCoverage={'internalContext': 'unknown', 'sourceSnapshots': 'recoverable', 'sourceObservedByModel': 'unknown'}))
     if not samples:
@@ -460,7 +522,7 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
                     openToolCalls=len(set(tool_calls)-paired_calls), traceEventCount=len(selected),
                     actorAttribution='recorded_local_origin_and_native_input_links_not_strong_authentication', archiveClosure=archives,
                     gaps=[item for item in issues if item.get('severity') == 'gap'])
-    return dict(schema='sceneagent-generation-consumer-v2', version=2, projectId=root.name, generationId=generation_id,
+    return dict(schema=schema, version=version, projectId=root.name, generationId=generation_id,
                 passed=bool(agent_samples) and not any(item.get('severity') == 'error' for item in issues),
                 traceRef=trace_ref, traceHash=trace_hash,
                 sampleCount=len(samples), editSampleCount=edits, toolSampleCount=len(samples)-edits,
@@ -469,7 +531,8 @@ def consume(project_directory, generation_id=None, trace_ref='generation-trace.j
                 consumedSourceHashes=list(snapshots), samples=samples)
 
 
-def _sample_reader(project_directory, report):
+def open_sample_reader(project_directory, report):
+    """Validate one frozen report and return a reusable reader for its training samples."""
     root = Path(project_directory).resolve()
     if 'schema' not in report:
         if 'version' in report or not isinstance(report.get('samples'), list) or any(
@@ -478,7 +541,8 @@ def _sample_reader(project_directory, report):
                 for sample in report['samples']):
             raise ValueError('unrecognized legacy report schema')
         return lambda sample: dict(sample)
-    if report.get('schema') != 'sceneagent-generation-consumer-v2' or report.get('version') != 2:
+    compact = (report.get('schema'), report.get('version')) == ('sceneagent-generation-consumer-v3',3)
+    if not compact and (report.get('schema'), report.get('version')) != ('sceneagent-generation-consumer-v2',2):
         raise ValueError('unknown generation consumer schema or version')
     if report.get('projectId') != root.name or 'generationId' not in report:
         raise ValueError('report project or generation scope differs')
@@ -487,8 +551,9 @@ def _sample_reader(project_directory, report):
         raise ValueError('frozen trace hash is missing')
     if _reference_path(root, report.get('traceRef')) == (root/'generation-trace.jsonl').resolve():
         raise ValueError('restoration requires frozen trace, never active trace')
-    trace = _reference(root, report.get('traceRef'), digest)
-    rows = [json.loads(line) for line in trace.decode('utf8').splitlines() if line.strip()]
+    rows,actual = trace_rows(_reference_path(root,report.get('traceRef')))
+    if actual != digest:
+        raise ValueError('reference hash mismatch for frozen trace')
     if any(not isinstance(row, dict) for row in rows):
         raise ValueError('trace events must be objects')
     events, positions = {}, {}
@@ -504,11 +569,18 @@ def _sample_reader(project_directory, report):
     link_map, related = _related_events(rows, selected)
     public_inputs = []
     calls = {}
+    sources = {}
+    def source_files(source_hash, ref):
+        name = _archive_name(root.name,ref,'sources',source_hash)
+        if name not in sources:
+            sources[name] = _source_files(root,source_hash,ref)
+        return sources[name]
+
     for event in selected:
         _media(root, event)
         if event.get('type') == 'source_snapshot':
             source_hash = event.get('sourceHash')
-            _source_files(root, source_hash, event.get('snapshotRef'))
+            source_files(source_hash, event.get('snapshotRef'))
         public_input = _public_input(event)
         if public_input:
             public_inputs.append(public_input)
@@ -545,14 +617,18 @@ def _sample_reader(project_directory, report):
         return result
 
     def read(sample, restore=True):
+        material = {}
+        if compact and {'returned','beforeSources','afterSources'}.intersection(sample):
+            raise ValueError('reference sample contains an inline result or source')
         if sample.get('kind') == 'tool':
             event = event_ref(sample.get('eventId'), ('tool_call',))
             result = event_ref(sample.get('returnEventId'), ('tool_result',))
             if result.get('callEventId') != event['eventId'] or result.get('generationId') != event.get('generationId'):
                 raise ValueError('sample tool call/result pairing differs')
             returned = result['result'] if 'result' in result else {'isError': True, 'returnedError': result['error']}
-            if sample.get('action') != {'name': event['name'], 'args': event['args']} or sample.get('returned') != returned:
+            if sample.get('action') != {'name': event['name'], 'args': event['args']} or not compact and ('returned' not in sample or sample['returned'] != returned):
                 raise ValueError('sample tool content differs from frozen trace')
+            material['returned'] = returned
             suffix_start = positions[result['eventId']]
             expected_outcomes = _linked_outcomes(related, selected_positions[result['eventId']]+1,
                                                  link_map[event['eventId']] | link_map[result['eventId']])
@@ -567,8 +643,9 @@ def _sample_reader(project_directory, report):
             if sample.get('afterSourceHash') != event.get('sourceHash') or sample.get('beforeSourceHash') != event.get('previousSourceHash'):
                 raise ValueError('sample source version differs from frozen event')
             for prefix in ('before', 'after'):
-                files = _source_files(root, sample.get(prefix+'SourceHash'), sample.get(prefix+'SourceRef'))
-                if files != sample.get(prefix+'Sources'):
+                files = source_files(sample.get(prefix+'SourceHash'),sample.get(prefix+'SourceRef'))
+                material[prefix+'Sources'] = files
+                if not compact and files != sample.get(prefix+'Sources'):
                     raise ValueError('sample source snapshot hash or content differs')
         else:
             raise ValueError('unknown sample kind')
@@ -585,8 +662,8 @@ def _sample_reader(project_directory, report):
         if not restore:
             return
         restored = {key: value for key, value in sample.items() if key not in ('outcomeRefs', 'publicInputRefs')}
-        restored.update(outcomes=outcomes, publicInputs=inputs)
-        return restored
+        restored.update(material, outcomes=outcomes, publicInputs=inputs)
+        return deepcopy(restored)
     for sample in report['samples']:
         read(sample, restore=False)
     return read
@@ -594,21 +671,22 @@ def _sample_reader(project_directory, report):
 
 def iter_samples(project_directory, report):
     """Restore full training samples lazily from the report's hash-bound frozen trace."""
-    read = _sample_reader(project_directory, report)
+    read = open_sample_reader(project_directory, report)
     for sample in report['samples']:
         yield read(sample)
 
 
 def read_sample(project_directory, report, sample):
     """Restore one selected sample without expanding the remaining samples."""
-    return _sample_reader(project_directory, report)(sample)
+    return open_sample_reader(project_directory, report)(sample)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project_directory')
     parser.add_argument('--generation-id')
+    parser.add_argument('--compact', action='store_true')
     args = parser.parse_args()
-    report = consume(args.project_directory, args.generation_id)
+    report = consume(args.project_directory, args.generation_id,compact=args.compact)
     print(json.dumps(report, ensure_ascii=False))
     raise SystemExit(0 if report['passed'] else 1)

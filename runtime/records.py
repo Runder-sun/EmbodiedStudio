@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import json
 from collections import ChainMap
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from io import BytesIO
+import re
 import hashlib
 import math
 import os
+import sys
 from pathlib import Path, PurePosixPath
 import stat
 import tempfile
@@ -16,17 +20,33 @@ CAMERA_TIME_TOLERANCE = 1e-7
 
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, encoded=None, before_replace=None, sync=None, staged_publish=None):
     descriptor, filename = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
     temporary = Path(filename)
     try:
         with os.fdopen(descriptor, 'w') as file:
-            json.dump(value, file, ensure_ascii=False, allow_nan=False, indent=2)
+            if encoded is None:
+                json.dump(value, file, ensure_ascii=False, allow_nan=False, indent=2)
+            else:
+                file.write(encoded)
             file.flush()
-            os.fsync(file.fileno())
+            if staged_publish is not None:
+                staged_publish(file.fileno(), temporary, path)
+                return
+            (os.fsync if sync is None else sync)(file.fileno())
+        if before_replace is not None:
+            before_replace()
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def validate_publication(manifest, root):
@@ -206,6 +226,77 @@ def _plain_file_identity(directory, ref):
     return path, (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
 
 
+_BLOCK_MEMBER = re.compile(r'arrays/(block-[a-z0-9_]+)/([0-9]{1,16})-([0-9]{1,4})-([a-f0-9]{64})\.npy')
+
+
+def array_location(directory, reference):
+    ref = reference['ref']
+    match = _BLOCK_MEMBER.fullmatch(ref) if isinstance(ref, str) else None
+    if match:
+        block = 'arrays/'+match[1]+'.bin'
+        try:
+            path, identity = _plain_file_identity(directory, block)
+        except FileNotFoundError:
+            pass  # Policy and rubric mounts contain only the authorized individual NPY.
+        else:
+            start, size = int(match[2]), int(match[3])
+            if match[4] != reference['sha256'] or not 0 < size <= 4096 or start+size > identity[2]:
+                raise ValueError('invalid packed array range or digest')
+            return path, identity, (start,size)
+    path, identity = _plain_file_identity(directory, ref)
+    return path, identity, None
+
+
+def _member_bytes(path, span, expected):
+    with path.open('rb') as stream:
+        stream.seek(span[0])
+        data = stream.read(span[1])
+    if len(data) != span[1] or hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError('array artifact digest mismatch')
+    return data
+
+
+def expose_array(directory, destination, reference, *, link=False):
+    """Expose just one NPY, including for consumers using numpy.load directly."""
+    import shutil
+    source, _, span = array_location(directory, reference)
+    target = Path(destination)/reference['ref']
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        if span:
+            target.write_bytes(_member_bytes(source, span, reference['sha256']))
+        elif link:
+            os.link(source, target)
+        else:
+            shutil.copyfile(source, target)
+    return target
+
+
+class ArrayBlock:
+    """One lazily allocated, append-only small-array file per control transaction."""
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.stream = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.stream is not None:
+            self.stream.close()
+
+    def add(self, data, checksum, pending):
+        if self.stream is None:
+            self.stream = tempfile.NamedTemporaryFile(mode='wb', buffering=0, dir=self.directory/'arrays',
+                                                       prefix='block-', suffix='.bin', delete=False)
+        path = Path(self.stream.name)
+        start = self.stream.tell()
+        if self.stream.write(data) != len(data):
+            raise OSError('incomplete array block write')
+        pending.add(path)
+        return f'arrays/{path.stem}/{start}-{len(data)}-{checksum}.npy'
+
+
 def read_array(directory, reference, *, _cache=None):
     import numpy as np
     if not isinstance(reference, dict) or set(reference) != {'ref', 'sha256', 'dtype', 'shape'}:
@@ -213,17 +304,18 @@ def read_array(directory, reference, *, _cache=None):
     ref = reference['ref']
     if not isinstance(ref, str) or len(PurePosixPath(ref).parts) < 2 or PurePosixPath(ref).parts[0] != 'arrays':
         raise ValueError('array reference is outside episode scope')
-    path, identity = _plain_file_identity(directory, ref)
-    key = ('read', str(path), reference['sha256'], reference['dtype'], tuple(reference['shape']))
+    path, identity, span = array_location(directory, reference)
+    key = ('read', str(path), span, reference['sha256'], reference['dtype'], tuple(reference['shape']))
     cached = _cache.get(key) if _cache is not None else None
     if cached is not None:
         if cached[0] != identity:
             raise ValueError('array artifact identity or digest changed during validation')
         _cache[key] = cached
         return cached[1]
-    if _file_digest(path) != reference['sha256']:
+    data = _member_bytes(path, span, reference['sha256']) if span else None
+    if not span and _file_digest(path) != reference['sha256']:
         raise ValueError('array artifact digest mismatch')
-    try:array = np.load(path, allow_pickle=False, mmap_mode='r')
+    try:array = np.load(BytesIO(data) if span else path, allow_pickle=False, mmap_mode=None if span else 'r')
     except (OSError, ValueError, TypeError):raise ValueError('array artifact is not a plain native array') from None
     if not isinstance(array, np.ndarray):
         if callable(getattr(array, 'close', None)):array.close()
@@ -231,6 +323,7 @@ def read_array(directory, reference, *, _cache=None):
     if (array.dtype.kind not in 'buif' or array.dtype.hasobject or str(array.dtype) != reference['dtype']
             or list(array.shape) != reference['shape'] or not np.isfinite(array).all()):
         raise ValueError('array artifact dtype/shape/value mismatch')
+    array.flags.writeable = False
     after = path.stat()
     if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
         raise ValueError('array artifact changed during validation')
@@ -250,7 +343,12 @@ def array_references(value):
         for child in value:yield from array_references(child)
 
 
-def _array_reference(directory, array, *, _cache=None):
+def _sync_array(path):
+    with path.open('rb') as file:
+        os.fsync(file.fileno())
+
+
+def _array_reference(directory, array, *, _cache=None, pending_sync=None, block=None):
     import numpy as np
     root = Path(directory)/'arrays'; root.mkdir(exist_ok=True)
     if root.is_symlink():raise ValueError('array output directory must be episode-owned')
@@ -261,17 +359,33 @@ def _array_reference(directory, array, *, _cache=None):
             hashlib.sha256(memoryview(content).cast('B') if content.size else b'').hexdigest())
         if key in _cache:
             reference = _cache[key]
-            read_array(directory, reference, _cache=_cache)
+            current = block and block.stream and reference['ref'].startswith('arrays/'+Path(block.stream.name).stem+'/')
+            read_array(directory, reference, _cache=None if current else _cache)
             _cache[key] = reference
             return deepcopy(reference)
+    if block is not None and pending_sync is not None and array.nbytes <= 4096:
+        encoded = BytesIO()
+        np.save(encoded, array, allow_pickle=False)
+        data = encoded.getvalue()
+        if len(data) <= 4096:
+            sha = hashlib.sha256(data).hexdigest()
+            ref = block.add(data, sha, pending_sync)
+            reference = {'ref':ref, 'sha256':sha, 'dtype':str(array.dtype), 'shape':list(array.shape)}
+            if _cache is not None:
+                _cache[key] = reference
+            return reference
     descriptor, name = tempfile.mkstemp(prefix='array.', suffix='.tmp', dir=root)
     try:
         with os.fdopen(descriptor, 'wb') as file:
-            np.save(file, array, allow_pickle=False); file.flush(); os.fsync(file.fileno())
+            np.save(file, array, allow_pickle=False)
+            if pending_sync is None:
+                file.flush(); os.fsync(file.fileno())
         sha = _file_digest(name); target = root/(sha+'.npy')
         if target.exists():
             if target.is_symlink() or _file_digest(target) != sha:raise ValueError('immutable array artifact differs')
         else:Path(name).replace(target)
+        if pending_sync is not None:
+            pending_sync.add(target)
     finally:Path(name).unlink(missing_ok=True)
     reference = {'ref':str(target.relative_to(directory)), 'sha256':sha, 'dtype':str(array.dtype), 'shape':list(array.shape)}
     if _cache is not None:
@@ -286,8 +400,10 @@ def _clock(value):
         raise ValueError('observation physical clock/origin is invalid')
 
 
-def validate_streams(value, io, *, truth=False, directory=None, write=False, selected=None, _array_cache=None):
+def validate_streams(value, io, *, truth=False, directory=None, write=False, selected=None, _array_cache=None, pending_sync=None, block=None, check_only=False):
     """Check frozen source metadata; values originate only in the trusted runtime caller."""
+    if check_only and write:
+        raise ValueError('check-only observation cannot write records')
     _clock(value)
     if set(value)-{'time','simulationTime','timeOrigin','physicsStep','stageId','streams','streamStatus','cameraFrames'}:
         raise ValueError('native facts must use declared streams, not claimed top-level measurements')
@@ -297,7 +413,7 @@ def validate_streams(value, io, *, truth=False, directory=None, write=False, sel
     values, statuses = value.get('streams'), value.get('streamStatus', {})
     if not isinstance(values, dict) or not isinstance(statuses, dict) or set(values)-names or set(statuses)-names:
         raise ValueError('unknown or unauthorized native stream')
-    result = deepcopy(value); result['streams'] = {}
+    result = None if check_only else {**deepcopy({k:v for k,v in value.items() if k != 'streams'}), 'streams':{}}
     for name in names:
         status = statuses.get(name, {'status':'available'})
         if not isinstance(status, dict) or set(status)-{'status','reason','sampleTime','physicsStep'}:
@@ -317,13 +433,16 @@ def validate_streams(value, io, *, truth=False, directory=None, write=False, sel
         item = values[name]; spec = io['streams'][name]
         if isinstance(item, dict) and 'ref' in item:
             if directory is None:raise ValueError('native array validation requires episode scope')
-            _typed_array(read_array(directory, item, _cache=_array_cache), spec); result['streams'][name] = deepcopy(item)
+            _typed_array(read_array(directory, item, _cache=_array_cache), spec)
+            if not check_only:
+                result['streams'][name] = deepcopy(item)
         else:
             array = _typed_array(item, spec)
             if array.size > 64 or array.size == 0:
                 if not write or directory is None:raise ValueError('large native arrays require committed artifact references')
-                result['streams'][name] = _array_reference(directory, array, _cache=_array_cache)
-            else:result['streams'][name] = array.tolist()
+                result['streams'][name] = _array_reference(directory, array, _cache=_array_cache, pending_sync=pending_sync, block=block)
+            elif not check_only:
+                result['streams'][name] = array.tolist()
     return result
 
 
@@ -356,7 +475,7 @@ def _validate_cycle(cycle, io, directory, *, _array_cache=None):
             or set(cycle['executedAction'])-set(cycle['targetAction'])):
         raise ValueError('recorded boundary or applied command differs from its request')
     for value, truth in ((before,False),(after,False),(cycle['truthBefore'],True),(cycle['truthAfter'],True)):
-        validate_streams(value, io, truth=truth, directory=directory, _array_cache=_array_cache)
+        validate_streams(value, io, truth=truth, directory=directory, _array_cache=_array_cache, check_only=True)
     steps = cycle['physicalSteps']
     if (type(steps) is not int or steps <= 0 or after['physicsStep']-before['physicsStep'] != steps
             or before['stageId'] != after['stageId'] or before['timeOrigin'] != after['timeOrigin']
@@ -373,7 +492,7 @@ def _validate_cycle(cycle, io, directory, *, _array_cache=None):
         for index, sample in enumerate(samples,1):
             _clock(sample)
             due = _physical_streams(io, sample['physicsStep'])
-            validate_streams(sample, io, truth=True, directory=directory, selected=due, _array_cache=_array_cache)
+            validate_streams(sample, io, truth=True, directory=directory, selected=due, _array_cache=_array_cache, check_only=True)
             if sample['physicsStep'] != before['physicsStep']+index or sample['stageId'] != before['stageId'] or sample['timeOrigin'] != before['timeOrigin']:
                 raise ValueError('physical samples changed clock, origin or substep identity')
             for name in due:
@@ -388,17 +507,36 @@ def _validate_cycle(cycle, io, directory, *, _array_cache=None):
 
 
 
-def reset_facts(initial_snapshot):
-    return {'phase': 'reset', 'initialSnapshot': deepcopy(initial_snapshot)}
+def reset_facts(initial_snapshot, rubric_context=None):
+    facts = {'phase': 'reset', 'initialSnapshot': deepcopy(initial_snapshot)}
+    if rubric_context is not None:
+        facts['runtimeContext'] = deepcopy(rubric_context)
+    return facts
 
 
-def cycle_facts(row):
+def _cycle_fact_view(row, rubric_context):
     keys = ('cycleId', 'timeStart', 'timeEnd', 'observation', 'nextObservation', 'targetAction',
             'executedAction', 'physicalSteps', 'events', 'truthBefore', 'truthAfter')
-    facts = {'phase': 'transition', **{key: deepcopy(row[key]) for key in keys}}
+    facts = {'phase': 'transition', **{key:row[key] for key in keys}}
     if 'physicalSamples' in row:
-        facts['physicalSamples'] = deepcopy(row['physicalSamples'])
+        facts['physicalSamples'] = row['physicalSamples']
+    if rubric_context is not None:
+        facts['runtimeContext'] = rubric_context
     return facts
+
+
+def cycle_facts(row, rubric_context=None):
+    return {key:deepcopy(value) for key,value in _cycle_fact_view(row, rubric_context).items()}
+
+
+def encode_committed_cycle(cycle):
+    """Serialize the writer's own cycle_facts projection using the original JSONL format."""
+    encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False).encode
+    fields = {key:encode(value) for key,value in cycle.items() if key != 'facts'}
+    facts = cycle['facts']
+    fields['facts'] = '{'+', '.join(encode(key)+': '+(encode(facts[key]) if key=='phase' else fields[key])
+                                    for key in facts)+'}'
+    return '{'+', '.join(encode(key)+': '+fields[key] for key in cycle)+'}'
 
 
 def _score_preview(session, phase, facts):
@@ -418,28 +556,107 @@ def _score_preview(session, phase, facts):
                 'details': {'scoreUnavailable': True}}}, 'unavailable', {'type': type(error).__name__, 'message': str(error)}
 
 
+def _publish_record_index(temporary, destination):
+    temporary.replace(destination)
+    _sync_directory(destination.parent)
+
+
+def commit_group(pool, requests):
+    """Start the group's file syncs together. Publish each index after its own file pair is durable."""
+    from concurrent.futures import wait
+    from runtime.policy_batch import run_policy_batch
+    directories = [recorder.directory.resolve() for recorder, _ in requests]
+    if len(set(directories)) != len(directories):
+        raise ValueError('group commits require independent episode directories')
+    if not requests:
+        return []
+
+    def write(index, submit):
+        recorder, cycle = requests[index]
+        def publish(index_fd, temporary, destination):
+            try:
+                error = submit((recorder.file.fileno(), index_fd, temporary, destination))
+                if error is not None:
+                    raise error
+            except BaseException:
+                recorder.failed = True  # The appended row may extend beyond the accepted index.
+                raise
+        try:
+            return recorder.commit(**cycle, _group_publish=publish)
+        except Exception as error:
+            return error
+
+    def finish_index(data_sync, index_fd, temporary, destination):
+        os.fsync(index_fd)
+        data_sync.result()
+        _publish_record_index(temporary, destination)
+
+    def flush(staged):
+        data_jobs, publications, errors = {}, {}, {}
+        try:
+            # Submit data first so even a caller sharing an executor with a lane cannot self-deadlock.
+            for index, (data_fd, _, _, _) in staged.items():
+                recorder, _ = requests[index]
+                try:
+                    data_jobs[index] = recorder._sync_pool.submit(os.fsync, data_fd)
+                except Exception as error:
+                    errors[index] = error
+            for index, job in data_jobs.items():
+                _, index_fd, temporary, destination = staged[index]
+                try:
+                    publications[index] = pool.submit(finish_index, job, index_fd, temporary, destination)
+                except Exception as error:
+                    errors[index] = error
+        finally:
+            # Writers retain their open files until every submitted job has left the kernel.
+            wait([*data_jobs.values(), *publications.values()])
+        for index, publication in publications.items():
+            try:
+                publication.result()
+            except Exception as error:
+                errors[index] = error
+        return {index:errors.get(index) for index in staged}
+
+    results = run_policy_batch(len(requests), write, flush)
+    for result in results:
+        if isinstance(result, Exception):
+            raise result
+    return results
+
+
 class Recorder:
-    def __init__(self, directory, *, io, recording=None, task=None):
+    def __init__(self, directory, *, io, recording=None, task=None, pack_small_arrays=False, rubric_context=None):
+        self.pack_small_arrays = pack_small_arrays
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.io = validate_io(deepcopy(io))
+        self.rubric_context = deepcopy(rubric_context)
+        if self.rubric_context is not None:
+            from runtime.consumption import validate_record_rubric_context
+            validate_record_rubric_context({'io': self.io, 'rubricContext': self.rubric_context})
         from runtime.scene import validate_recording
         recording = validate_recording(deepcopy(recording) if recording is not None else {'cameras': [], 'primaryCameraId': None})
         self.file = (self.directory / 'transitions.jsonl').open('w')
         self.cycles, self.physical_steps, self.failed = 0, 0, False
         self.initial_snapshot, self.session, self._committed_observation = None, None, None
         self._array_cache = {}
+        self.summary = CommittedSummary()
+        self._sync_pool = ThreadPoolExecutor(max_workers=12)
         self.index = {'schema': 'sceneagent-control-transitions-v6', 'engine': 'isaacsim', 'physics': 'physx',
                       'io': self.io, 'recording': recording,
                       'task': {key: deepcopy(task[key]) for key in ('id', 'instruction', 'bindings', 'measurements')} if task is not None else None,
                       'committedCycles': 0, 'committedBytes': 0, 'physicalSteps': 0, 'status': 'initializing',
                       'terminated': False, 'truncated': False}
+        if self.rubric_context is not None:
+            self.index['rubricContext'] = deepcopy(self.rubric_context)
+        if self.pack_small_arrays:
+            self.index['arrayStorage'] = 'sceneagent-npy-blocks-v1'
         atomic_json(self.directory / 'records.json', self.index)
 
-    def _snapshot(self, snapshot, *, _array_cache=None):
+    def _snapshot(self, snapshot, *, _array_cache=None, pending_sync=None, block=None):
         try:
-            return {'observation': validate_streams(snapshot['observation'], self.io, directory=self.directory, write=True, _array_cache=_array_cache),
-                    'truth': validate_streams(snapshot['truth'], self.io, truth=True, directory=self.directory, write=True, _array_cache=_array_cache)}
+            return {'observation': validate_streams(snapshot['observation'], self.io, directory=self.directory, write=True, _array_cache=_array_cache, pending_sync=pending_sync, block=block),
+                    'truth': validate_streams(snapshot['truth'], self.io, truth=True, directory=self.directory, write=True, _array_cache=_array_cache, pending_sync=pending_sync, block=block)}
         except (OSError, ValueError, TypeError):
             self.failed = True
             raise
@@ -469,21 +686,38 @@ class Recorder:
         _validate_boundary(initial_snapshot['observation'], initial_snapshot['truth'])
         if initial_snapshot['observation']['physicsStep'] != 0:
             raise ValueError('initial snapshot must start at the actual reset origin')
-        facts = reset_facts(initial_snapshot)
+        # The native Environment creates its Recorder before handing it the scoring session.
+        rubric_context = self.rubric_context
+        if rubric_context is None:
+            rubric_context = deepcopy(getattr(session, 'rubric_context', None))
+        if rubric_context is not None:
+            from runtime.consumption import validate_record_rubric_context
+            validate_record_rubric_context({'io': self.io, 'rubricContext': rubric_context})
+        facts = reset_facts(initial_snapshot, rubric_context)
         staged, status, error = _score_preview(session, 'reset', facts)
-        initial = {'facts': facts, 'factsDigest': _physical_digest(facts), **deepcopy(staged),
+        facts_digest = _physical_digest(facts)
+        facts.pop('runtimeContext', None)
+        initial = {'facts': facts, 'factsDigest': facts_digest, **deepcopy(staged),
                    'scoreStatus': status, 'scoreError': error}
         next_index = dict(self.index, initialSnapshot=deepcopy(initial_snapshot),
                           initialSnapshotDigest=_physical_digest(initial_snapshot), rubric=deepcopy(session.descriptor),
                           initialRubric=initial, lastResult=deepcopy(staged['result']),
                           terminated=staged['result']['terminated'], truncated=status == 'unavailable',
                           status='running' if status == 'available' else 'score_unavailable')
+        if rubric_context is not None:
+            next_index['rubricContext'] = deepcopy(rubric_context)
         try:
             atomic_json(self.directory / 'records.json', next_index)
+            _sync_directory(self.directory)
+            _sync_directory(self.directory.parent)
         except (OSError, ValueError, TypeError):
             self.failed = True
             raise
+        mutable = {'committedCycles', 'committedBytes', 'physicalSteps', 'lastResult', 'terminated', 'truncated'}
+        fixed = {key: value for key, value in next_index.items() if key not in mutable}
+        self._index_prefix = json.dumps(fixed, ensure_ascii=False, allow_nan=False, separators=(',', ':'))[:-1]
         self.index, self.session, self.initial_snapshot = next_index, session, deepcopy(initial_snapshot)
+        self.rubric_context = rubric_context
         if status == 'available':
             try:
                 session.accept(staged)
@@ -494,7 +728,14 @@ class Recorder:
         return self.last_result
 
     def commit(self, before, target_action, executed_action, after, physical_steps, events=(), truth_before=None,
-               truth_after=None, physical_samples=None, *, truncated=False):
+               truth_after=None, physical_samples=None, *, truncated=False, _group_publish=None):
+        with ArrayBlock(self.directory) as block:
+            return self._commit(before, target_action, executed_action, after, physical_steps, events, truth_before,
+                truth_after, physical_samples, truncated=truncated, block=block if self.pack_small_arrays else None,
+                group_publish=_group_publish)
+
+    def _commit(self, before, target_action, executed_action, after, physical_steps, events, truth_before,
+                truth_after, physical_samples, *, truncated, block, group_publish=None):
         if self.failed or self.file.closed:
             raise RuntimeError('recorder failed; close this episode')
         if self.session is None:
@@ -504,8 +745,9 @@ class Recorder:
         validate_action(target_action, self.io)
         validate_action(executed_action, self.io)
         array_cache = ChainMap({}, self._array_cache)
-        initial = self._snapshot({'observation': before, 'truth': truth_before}, _array_cache=array_cache)
-        final = self._snapshot({'observation': after, 'truth': truth_after}, _array_cache=array_cache)
+        pending_sync = set()
+        initial = self._snapshot({'observation': before, 'truth': truth_before}, _array_cache=array_cache, pending_sync=pending_sync, block=block)
+        final = self._snapshot({'observation': after, 'truth': truth_after}, _array_cache=array_cache, pending_sync=pending_sync, block=block)
         expected_observation = self._committed_observation
         expected_truth = self.index['initialSnapshot']['truth'] if self.cycles == 0 else self._committed_truth
         if initial['observation'] != expected_observation or initial['truth'] != expected_truth:
@@ -524,33 +766,55 @@ class Recorder:
                 for sample in physical_samples:
                     _clock(sample)
                     cycle['physicalSamples'].append(validate_streams(sample, self.io, truth=True, directory=self.directory,
-                        write=True, selected=_physical_streams(self.io, sample['physicsStep']), _array_cache=array_cache))
+                        write=True, selected=_physical_streams(self.io, sample['physicsStep']), _array_cache=array_cache, pending_sync=pending_sync, block=block))
+            # All sidecars must be durable before scoring and publishing this cycle.
+            if len(pending_sync) == 1:
+                _sync_array(pending_sync.pop())
+            elif pending_sync:
+                list(self._sync_pool.map(_sync_array, pending_sync))
+            if block is not None and block.stream is not None:
+                for folder in (self.directory/'arrays', self.directory):
+                    _sync_directory(folder)
             _validate_cycle(cycle, self.io, self.directory, _array_cache=array_cache)
         except (ValueError, TypeError, OSError):
             self.failed = True
             raise
-        facts = cycle_facts(cycle)
+        # These are recorder-owned snapshots; _score_preview isolates the grading input.
+        facts = _cycle_fact_view(cycle, self.rubric_context)
         staged, status, error = _score_preview(self.session, 'transition', facts)
-        cycle.update(facts=facts, factsDigest=_physical_digest(facts), rubricResult=deepcopy(staged['result']),
+        facts_digest = _physical_digest(facts)
+        facts.pop('runtimeContext', None)  # Shared context is stored once in the committed episode index.
+        cycle.update(facts=facts, factsDigest=facts_digest, rubricResult=deepcopy(staged['result']),
                      rubricState=deepcopy(staged['state']), scoreStatus=status, scoreError=error,
                      terminated=staged['result']['terminated'], truncated=bool(truncated or status == 'unavailable'))
         from runtime.jobs import measure
         try:
             with measure('recordWrite'):
-                self.file.write(json.dumps(cycle, ensure_ascii=False, allow_nan=False)+'\n')
+                self.file.write(encode_committed_cycle(cycle)+'\n')
                 self.file.flush()
-                os.fsync(self.file.fileno())
-            next_index = dict(self.index, committedCycles=self.cycles+1, committedBytes=self.file.tell(),
+                data_sync = self._sync_pool.submit(os.fsync, self.file.fileno()) if group_publish is None else None
+            changes = dict(committedCycles=self.cycles+1, committedBytes=self.file.tell(),
                               physicalSteps=self.physical_steps+physical_steps, lastResult=deepcopy(staged['result']),
                               terminated=cycle['terminated'], truncated=cycle['truncated'])
+            next_index = {**self.index, **changes}
             with measure('recordIndex'):
-                atomic_json(self.directory / 'records.json', next_index)
+                suffix = json.dumps(changes, ensure_ascii=False, allow_nan=False, separators=(',', ':'))[1:]
+                encoded = self._index_prefix+','+suffix
+                if group_publish is not None:
+                    atomic_json(self.directory/'records.json', next_index, encoded=encoded, staged_publish=group_publish)
+                else:
+                    try:
+                        atomic_json(self.directory/'records.json', next_index, encoded=encoded, before_replace=data_sync.result)
+                    finally:
+                        data_sync.result()  # Join even when preparing the index failed.
+                    _sync_directory(self.directory)
         except (OSError, ValueError, TypeError):
             self.failed = True
             raise
         self.index = next_index
         self.cycles += 1
         self.physical_steps += physical_steps
+        self.summary.append(cycle, next_index)
         if status == 'available':
             try:
                 self.session.accept(staged)
@@ -562,7 +826,20 @@ class Recorder:
         self._array_cache = array_cache.maps[0]
         return self.cycles-1
 
+    def close_summary(self):
+        index = json.loads((self.directory/'records.json').read_bytes())
+        size = (self.directory/'transitions.jsonl').stat().st_size
+        if 'initialSnapshot' not in index or index != self.index or size < index['committedBytes']:
+            # A close/index failure may leave a different durable boundary.
+            rows, index, tail = read_transitions(self.directory)
+            summary = CommittedSummary()
+            for row in rows:
+                summary.append(row, index)
+            return index, tail, summary
+        return index, size != index['committedBytes'], self.summary
+
     def close(self, reason):
+        self._sync_pool.shutdown(wait=True)
         if self.file.closed:
             self._array_cache.clear()
             return
@@ -571,6 +848,7 @@ class Recorder:
         next_index = dict(self.index, status=reason, endReason=reason)
         try:
             atomic_json(self.directory / 'records.json', next_index)
+            _sync_directory(self.directory)
             self.index = next_index
         finally:
             self.file.close()
@@ -581,6 +859,10 @@ def read_transitions(directory):
     directory = Path(directory)
     index = json.loads((directory / 'records.json').read_text())
     validate_protocol(index, 'sceneagent-control-transitions-v6', native=False)
+    if 'rubricContext' in index:
+        from runtime.consumption import validate_record_rubric_context
+        validate_record_rubric_context(index)
+    rubric_context = index.get('rubricContext')
     from runtime.scene import validate_recording
     validate_recording(index.get('recording'))
     if any(type(index.get(key)) is not int or index[key] < 0 for key in ('committedBytes', 'committedCycles', 'physicalSteps')):
@@ -589,13 +871,21 @@ def read_transitions(directory):
     if initial is None or index.get('initialSnapshotDigest') != _physical_digest(initial):
         raise ValueError('initial snapshot is missing or its digest differs')
     reset = index.get('initialRubric', {})
-    if reset.get('facts') != reset_facts(initial) or reset.get('factsDigest') != _physical_digest(reset['facts']):
+    facts = reset_facts(initial, rubric_context)
+    facts_digest = _physical_digest(facts)
+    facts.pop('runtimeContext', None)
+    if reset.get('facts') != facts or reset.get('factsDigest') != facts_digest:
         raise ValueError('reset rubric facts differ from the unique initial snapshot')
-    raw = (directory / 'transitions.jsonl').read_bytes()
-    prefix = raw[:index['committedBytes']]
-    if len(prefix) != index['committedBytes'] or (prefix and not prefix.endswith(b'\n')):
-        raise ValueError('committed transition prefix is missing or truncated')
-    rows = [json.loads(line) for line in prefix.splitlines()]
+    rows = []
+    remaining = index['committedBytes']
+    with (directory / 'transitions.jsonl').open('rb') as stream:
+        while remaining:
+            line = stream.readline(min(remaining, sys.maxsize))
+            if not line.endswith(b'\n'):
+                raise ValueError('committed transition prefix is missing or truncated')
+            rows.append(json.loads(line))
+            remaining -= len(line)
+        tail = bool(stream.read(1))
     array_cache = {}
     validate_streams(initial['observation'], index['io'], directory=directory, _array_cache=array_cache)
     validate_streams(initial['truth'], index['io'], truth=True, directory=directory, _array_cache=array_cache)
@@ -616,8 +906,10 @@ def read_transitions(directory):
             raise ValueError('control cycles exist after episode termination')
         if row['observation'] != previous_observation or row['truthBefore'] != previous_truth:
             raise ValueError('control cycle initial/previous boundary facts differ')
-        facts = cycle_facts(row)
-        if row.get('facts') != facts or row.get('factsDigest') != _physical_digest(facts):
+        facts = cycle_facts(row, rubric_context)
+        facts_digest = _physical_digest(facts)
+        facts.pop('runtimeContext', None)
+        if row.get('facts') != facts or row.get('factsDigest') != facts_digest:
             raise ValueError('committed rubric facts differ from actual control facts')
         if row['terminated'] != row['rubricResult']['terminated']:
             raise ValueError('generated termination differs from committed result')
@@ -631,12 +923,16 @@ def read_transitions(directory):
         raise ValueError('record index termination differs from committed facts')
     if bool(index.get('truncated')) != bool(last['truncated'] if last else reset['scoreStatus'] == 'unavailable'):
         raise ValueError('record index truncation differs from committed facts')
-    return rows, index, len(raw) > len(prefix)
+    return rows, index, tail
 
 
 def execution_counts(directory, total_executed_steps, *, _transitions=None):
     """Physical execution can have a diagnostic tail beyond the committed rows."""
     _, index, tail = read_transitions(directory) if _transitions is None else _transitions
+    return committed_counts(index, tail, total_executed_steps)
+
+
+def committed_counts(index, tail, total_executed_steps):
     if type(total_executed_steps) is not int or total_executed_steps < index['physicalSteps']:
         raise ValueError('executed physical steps are smaller than the committed prefix')
     return {'controlCycles': index['committedCycles'], 'physicalSteps': index['physicalSteps'],
@@ -702,47 +998,77 @@ def project_annotations(rows, task, rubric):
     """Interpret generated labels only; source facts and task success remain unchanged."""
     result, active = [], {}
     for row in rows:
-        details = row['rubricResult'].get('details')
-        annotations = details.get('annotations', []) if isinstance(details, dict) else []
-        if not isinstance(annotations, list):
-            raise ValueError('generated annotations must be a list')
-        seen, current = set(), {}
-        for annotation in annotations:
-            if not isinstance(task, dict) or not isinstance(task.get('bindings'), dict):
-                raise ValueError('generated annotations require frozen task bindings')
-            if (not isinstance(annotation, dict) or set(annotation) != {'id', 'text', 'bindings'}
-                    or not isinstance(annotation['id'], str) or not annotation['id']
-                    or not isinstance(annotation['text'], str) or not annotation['text']
-                    or not isinstance(annotation['bindings'], list)
-                    or any(not isinstance(role, str) or role not in task['bindings'] for role in annotation['bindings'])
-                    or len(set(annotation['bindings'])) != len(annotation['bindings']) or annotation['id'] in seen):
-                raise ValueError('generated annotation has invalid identity, text or binding roles')
-            seen.add(annotation['id'])
-            nodes = []
-            for role in annotation['bindings']:
-                reference = task['bindings'][role]
-                id = reference if isinstance(reference, str) else reference.get('objectId', reference.get('frame'))
-                if not isinstance(id, str) or not id:
-                    raise ValueError('generated annotation binding lacks a frozen nodeId')
-                nodes.append(id)
-            key = json.dumps(annotation, sort_keys=True)
-            prior = active.get(key)
-            if prior is None or prior['cycleEnd'] != row['cycleId']:
-                prior = {'kind': 'generated_interpretation', **deepcopy(annotation), 'nodeIds': sorted(set(nodes)),
-                         'cycleStart': row['cycleId'], 'cycleEnd': row['cycleId'],
-                         'timeStart': row['timeStart'], 'timeEnd': row['timeStart'],
-                         'source': {'taskId': task['id'], 'rubric': deepcopy(rubric)}, 'factRefs': []}
-                result.append(prior)
-            prior.update(cycleEnd=row['cycleId']+1, timeEnd=row['timeEnd'])
-            prior['factRefs'].append({'cycleId': row['cycleId'], 'factsDigest': row['factsDigest']})
-            current[key] = prior
-        active = current
+        active = _append_annotations(result, active, row, task, rubric)
     return result
+
+
+def _append_annotations(result, active, row, task, rubric):
+    details = row['rubricResult'].get('details')
+    annotations = details.get('annotations', []) if isinstance(details, dict) else []
+    if not isinstance(annotations, list):
+        raise ValueError('generated annotations must be a list')
+    seen, current = set(), {}
+    for annotation in annotations:
+        if not isinstance(task, dict) or not isinstance(task.get('bindings'), dict):
+            raise ValueError('generated annotations require frozen task bindings')
+        if (not isinstance(annotation, dict) or set(annotation) != {'id', 'text', 'bindings'}
+                or not isinstance(annotation['id'], str) or not annotation['id']
+                or not isinstance(annotation['text'], str) or not annotation['text']
+                or not isinstance(annotation['bindings'], list)
+                or any(not isinstance(role, str) or role not in task['bindings'] for role in annotation['bindings'])
+                or len(set(annotation['bindings'])) != len(annotation['bindings']) or annotation['id'] in seen):
+            raise ValueError('generated annotation has invalid identity, text or binding roles')
+        seen.add(annotation['id'])
+        nodes = []
+        for role in annotation['bindings']:
+            reference = task['bindings'][role]
+            id = reference if isinstance(reference, str) else reference.get('objectId', reference.get('frame'))
+            if not isinstance(id, str) or not id:
+                raise ValueError('generated annotation binding lacks a frozen nodeId')
+            nodes.append(id)
+        key = json.dumps(annotation, sort_keys=True)
+        prior = active.get(key)
+        if prior is None or prior['cycleEnd'] != row['cycleId']:
+            prior = {'kind': 'generated_interpretation', **deepcopy(annotation), 'nodeIds': sorted(set(nodes)),
+                     'cycleStart': row['cycleId'], 'cycleEnd': row['cycleId'],
+                     'timeStart': row['timeStart'], 'timeEnd': row['timeStart'],
+                     'source': {'taskId': task['id'], 'rubric': deepcopy(rubric)}, 'factRefs': []}
+            result.append(prior)
+        prior.update(cycleEnd=row['cycleId']+1, timeEnd=row['timeEnd'])
+        prior['factRefs'].append({'cycleId': row['cycleId'], 'factsDigest': row['factsDigest']})
+        current[key] = prior
+    return current
+
+
+class CommittedSummary:
+    def __init__(self):
+        self.events = []
+        self.annotations = []
+        self.annotation_error = None
+        self._active = {}
+        self.unavailable = False
+        self.score_error = None
+
+    def append(self, row, index):
+        self.events.extend(deepcopy(row['events']))
+        if row['scoreStatus'] == 'unavailable':
+            self.unavailable = True
+            self.score_error = row['scoreError']
+        if self.annotation_error is None:
+            try:
+                self._active = _append_annotations(self.annotations, self._active, row, index['task'], index['rubric'])
+            except (ValueError, TypeError) as error:
+                self.annotation_error = {'type':type(error).__name__, 'message':'annotation export failed: '+str(error)}
+                self.annotations.clear()
+                self._active.clear()
 
 
 def load_batch(directory, io=None, *, _transitions=None):
     """Read structured paired samples. Qualification needs the actual frozen I/O."""
     rows, index, tail = read_transitions(directory) if _transitions is None else _transitions
+    if _transitions is not None and 'rubricContext' in index:
+        from runtime.consumption import validate_record_rubric_context
+        validate_record_rubric_context(index)
     if io is not None and validate_io(io) != index['io']:
         raise ValueError('record I/O differs from the frozen environment contract')
     if not rows:raise ValueError('empty demonstration has no training samples')

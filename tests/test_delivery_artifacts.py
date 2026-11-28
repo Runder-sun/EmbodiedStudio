@@ -82,6 +82,35 @@ class DeliveryArtifactsTests(unittest.TestCase):
         pointer = dict(manifestRef='projects/p_test/delivery/run/manifest.json', sha256=hashlib.sha256(data).hexdigest())
         return project, source, pointer, binding, episodes
 
+    def test_compact_receipt_matches_both_verification_boundaries(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            project, source, ptr, binding, episodes = self.fixture(Path(d))
+            args = (project, ptr, binding, episodes, 'f'*64, '')
+            with patch.object(read_delivery, 'read_formats', return_value={'ok': True}):
+                first = read_delivery.consume(*args, compact=True)
+                last = read_delivery.consume(*args, compact=True, frozen_ref=first['frozenManifestRef'])
+            self.assertEqual(first, last)
+            self.assertNotIn('files', first)
+            rows = json.loads((source/'manifest.json').read_bytes())['files']
+            self.assertEqual(first['fileCount'], len(rows))
+            self.assertEqual(first['totalBytes'], sum(row['bytes'] for row in rows))
+            report = project.parent.parent / first['artifactRef']
+            self.assertEqual(first['reportSha256'], hashlib.sha256(report.read_bytes()).hexdigest())
+
+    def test_separate_delivery_versions_share_only_verified_immutable_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project,source,pointer,binding,episodes = self.fixture(Path(tmp))
+            old,_ = read_delivery.freeze(project,pointer,binding,episodes)
+            (source/'new.bin').write_bytes(b'new')
+            self.publish(source,pointer,json.loads((source/'manifest.json').read_bytes()))
+            new,_ = read_delivery.freeze(project,pointer,binding,episodes)
+            self.assertNotEqual(old,new)
+            self.assertTrue((old/'binary.bin').samefile(new/'binary.bin'))
+            self.assertFalse((source/'binary.bin').samefile(new/'binary.bin'))
+            (source/'binary.bin').write_bytes(b'changed')
+            self.assertEqual((old/'binary.bin').stat().st_size,2097152)
+
     def publish(self, source, pointer, manifest):
         manifest['files'] = [dict(path=p.relative_to(source).as_posix(), bytes=p.stat().st_size,
             sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(source.rglob('*'))
@@ -257,6 +286,31 @@ class DeliveryArtifactsTests(unittest.TestCase):
                 if failure == 'digest': (source/'binary.bin').write_bytes(b'changed')
                 if failure == 'trace': (project/'generation-trace.jsonl').write_bytes(b'other\n')
                 with self.assertRaises(ValueError): freeze(project, pointer, binding, episodes)
+
+    def test_identical_files_share_only_inside_one_frozen_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project, source, pointer, binding, episodes, _ = self.archive_fixture(Path(tmp))
+            duplicate = source/'other.bin'
+            shutil.copyfile(source/'binary.bin', duplicate)
+            manifest = json.loads((source/'manifest.json').read_bytes())
+            self.publish(source, pointer, manifest)
+            frozen, _ = freeze(project, pointer, binding, episodes)
+            self.assertTrue(os.path.samefile(frozen/'binary.bin', frozen/'other.bin'))
+            self.assertFalse(os.path.samefile(frozen/'other.bin', duplicate))
+            duplicate.write_bytes(b'wrong')
+            project2 = project/'deliveries/artifacts'/pointer['sha256']
+            project2.rename(project2.with_name('previous'))
+            with self.assertRaises(ValueError):
+                freeze(project, pointer, binding, episodes)
+
+    def test_frozen_clone_or_copy_stays_independent_after_producer_edits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            project, source, pointer, binding, episodes, _ = self.archive_fixture(Path(temporary))
+            frozen, _ = freeze(project, pointer, binding, episodes)
+            expected = (source/'binary.bin').read_bytes()
+            (source/'binary.bin').write_bytes(b'new working bytes')
+            self.assertEqual((frozen/'binary.bin').read_bytes(), expected)
+            self.assertFalse(os.path.samefile(source/'binary.bin', frozen/'binary.bin'))
 
     def test_retry_reuses_verified_frozen_bytes_without_allocating_a_second_copy(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -443,6 +497,88 @@ class OfficialDeliveryArtifactsTests(unittest.TestCase):
         (self.project/'generation-trace.jsonl').write_bytes(b'changed\n')
         with self.assertRaisesRegex(ValueError, 'trace'):
             self.consume()
+
+
+
+class PreparationRecoveryTests(unittest.TestCase):
+    def test_overlapping_job_attaches_and_fresh_process_can_retrieve_receipt(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        with tempfile.TemporaryDirectory() as directory:
+            p,_,ptr,binding,eps = DeliveryArtifactsTests().fixture(Path(directory))
+            started,release = threading.Event(),threading.Event()
+            def formats(*args,**kwargs):
+                started.set()
+                self.assertTrue(release.wait(5))
+                return {'ok':True}
+            def prepare(job):
+                return read_delivery.prepare_receiver(p,ptr,binding,eps,'d'*64,'',job_id=job)
+            with patch.object(read_delivery,'read_formats',side_effect=formats) as reader, ThreadPoolExecutor(1) as pool:
+                first=pool.submit(prepare,'j_one')
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertTrue(prepare('j_two')['receiverPending'])
+                finally:release.set()
+                done=first.result()
+                self.assertEqual(done,prepare('j_one'))
+                self.assertEqual(done,prepare('j_two'))
+                self.assertEqual(reader.call_count,1)
+
+    def test_durable_freeze_rechecks_edited_files_before_reusing_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p,_,ptr,binding,eps=DeliveryArtifactsTests().fixture(Path(directory))
+            args=(p,ptr,binding,eps,'d'*64,'')
+            with patch.object(read_delivery,'read_formats',return_value={'ok':True}) as reader:
+                done=read_delivery.prepare_receiver(*args,job_id='j_first')
+                frozen=p/'deliveries/artifacts'/ptr['sha256']
+                data=frozen/'binary.bin'
+                with data.open('r+b') as stream:stream.write(b'X')
+                with self.assertRaisesRegex(ValueError,'produced file differs'):
+                    read_delivery.prepare_receiver(*args,job_id='j_second')
+                with self.assertRaisesRegex(ValueError,'produced file differs'):
+                    read_delivery.consume(*args, frozen_ref=done['frozenManifestRef'])
+                self.assertEqual(reader.call_count,1)
+
+    def test_cancel_marks_only_own_receiver_and_another_request_can_finish(self):
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            p,_,ptr,binding,eps=DeliveryArtifactsTests().fixture(Path(directory))
+            args=(p,ptr,binding,eps,'d'*64,'')
+            marker=Path(directory)/'reading'
+            def paused(*unused,**kw):
+                marker.touch()
+                time.sleep(6)
+                return {'ok':True}
+            with patch.object(read_delivery,'read_formats',side_effect=paused):
+                self.assertTrue(read_delivery.prepare_receiver(*args,job_id='a',detach=True)['receiverPending'])
+                for _ in range(200):
+                    if marker.exists():break
+                    time.sleep(.02)
+                self.assertTrue(marker.exists())
+                self.assertTrue(read_delivery.prepare_receiver(*args,job_id='a',cancel=True)['cancelRequested'])
+                os.wait()
+                with self.assertRaisesRegex(ValueError,'cancelled'):
+                    read_delivery.prepare_receiver(*args,job_id='a')
+            with patch.object(read_delivery,'read_formats',return_value={'ok':True}):
+                self.assertTrue(read_delivery.prepare_receiver(*args,job_id='b')['passed'])
+
+
+    def test_interrupted_copy_resumes_verified_large_file_without_rereading_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            p,_,ptr,binding,eps=DeliveryArtifactsTests().fixture(Path(directory))
+            args=(p,ptr,binding,eps,'e'*64,'')
+            original=read_delivery.copy_verified_input
+            def interrupt(source,target,row):
+                if row['path']=='raw.jsonl':raise OSError('simulated write failure')
+                return original(source,target,row)
+            def resumed(source,target,row):
+                self.assertNotEqual(row['path'],'binary.bin','resumed file was read again')
+                return original(source,target,row)
+            with patch.object(read_delivery,'copy_verified_input',side_effect=interrupt), self.assertRaises(OSError):
+                read_delivery.prepare_receiver(*args,job_id='first')
+            with patch.object(read_delivery,'copy_verified_input',side_effect=resumed), patch.object(read_delivery,'read_formats',return_value={}):
+                self.assertTrue(read_delivery.prepare_receiver(*args,job_id='second')['passed'])
 
 
 if __name__ == '__main__': unittest.main()

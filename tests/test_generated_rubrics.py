@@ -42,7 +42,7 @@ class GeneratedRubricTests(unittest.TestCase):
         self.addCleanup(session.close)
         return session
 
-    def array_session(self):
+    def array_session(self, selector=''):
         import numpy as np
         from runtime.records import _array_reference
         temporary = tempfile.TemporaryDirectory()
@@ -58,7 +58,21 @@ def evaluate(task, facts, state):
         'success': False, 'terminated': False, 'reward': reward,
         'details': {'visible': sorted(str(path.relative_to(Path.cwd())) for path in Path.cwd().rglob('*.npy'))}}}
 '''
-        return root,references,self.session(source,record_root=root)
+        return root,references,self.session(source+selector,record_root=root)
+
+    def test_selected_arrays_are_exactly_granted_and_revoked(self):
+        _, refs, session = self.array_session("def select_arrays(task, facts, state): return [facts['refs'][0]['ref']]")
+        for i, phase in enumerate(('reset', 'transition')):
+            ordered = refs if i == 0 else refs[::-1]
+            staged = session.preview(phase, {'refs': ordered})
+            self.assertEqual(staged['result']['details']['visible'], [ordered[0]['ref']])
+            session.accept(staged)
+
+    def test_selected_arrays_must_come_from_current_facts(self):
+        _, refs, session = self.array_session("def select_arrays(task, facts, state): return ['absent.npy']")
+        with self.assertRaisesRegex(worker.RubricUnavailable, 'outside'):
+            session.preview('reset', {'refs': refs})
+        self.assertIsNone(session.state)
 
     def test_repeated_array_refs_are_verified_once_and_current_copies_are_reused(self):
         from runtime import records

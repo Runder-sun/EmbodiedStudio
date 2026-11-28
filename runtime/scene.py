@@ -115,6 +115,7 @@ class World:
             raise ValueError('legacy World construction requires the package frozen worker')
         self.seed = seed
         self.nodes = {}
+        self._urdf_imports = {}
         self.relations = []
         self.interactions = []
         self.lights = deepcopy(lights)

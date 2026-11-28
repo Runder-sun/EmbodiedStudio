@@ -181,6 +181,35 @@ class RobotSetupContractsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,'verified successful exit'):
                     worker.robot_environment(root,root/'projects/p',base,manifest,world,{'robotSetupRef':ref,'jobId':'creator'})
 
+    def test_installation_extends_contact_paths_without_changing_existing_bindings(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as name:
+            root=Path(name).resolve();base,manifest,world,directory,descriptor,ref=self.installed_fixture(root)
+            original=['/World/fixture','/World/support']
+            robot='/World/robot_6c656674/model/gripper'
+            stream={'source':{'reader':'contact_report'},'actorPaths':original,'rateHz':10}
+            manifest['io']['streams']['contact']=deepcopy(stream)
+            path=root/ref; result=root/'jobs/creator/result.json'
+            with patch.object(worker,'verify_inputs',return_value=set()),patch.object(worker,'runtime_key',return_value='current'):
+                for routes, rate, allowed in [(original+[robot],10,True),
+                        ([robot]+original,10,False), (original[:1]+[robot],10,False),
+                        (original+['/World/other'],10,False), (original+[robot,robot],10,False),
+                        (original+[robot],5,False)]:
+                    installed={**stream,'actorPaths':routes,'rateHz':rate}
+                    descriptor['environment']['io']['streams']['contact']=installed
+                    path.write_text(json.dumps(descriptor))
+                    publication=json.loads(result.read_text()); checksum=worker.digest(path)
+                    publication.update(robotSetupSha256=checksum,publicationArtifactDigests={ref:checksum})
+                    result.write_text(json.dumps(publication))
+                    args=(root,root/'projects/p',base,manifest,world,{'robotSetupRef':ref})
+                    with self.subTest(routes=routes,rate=rate):
+                        if allowed:
+                            _, effective, _, _=worker.robot_environment(*args)
+                            self.assertEqual(effective['io']['streams']['contact'],installed)
+                        else:
+                            with self.assertRaisesRegex(ValueError,'protected environment'):
+                                worker.robot_environment(*args)
+
     def test_no_installation_retains_the_exact_base_environment(self):
         values=(Path('/system-fixture/base'),{'revision':'base'},object())
         actual=worker.robot_environment(Path('/system-fixture'),Path('/system-fixture/projects/p'),*values,{})

@@ -98,7 +98,13 @@ class ArrayPathTests(unittest.TestCase):
 class PhaseDiagnosticsTests(unittest.TestCase):
     def invoke(self, directory, fail=False):
         from runtime import simulation
-        payload = {'root':str(directory), 'operation':'consume'}
+        payload = {'root':str(directory), 'operation':'consume', 'projectId':'p_fixture', 'revision':'r_fixture'}
+        revision = directory/'projects'/'p_fixture'/'revisions'/'r_fixture'
+        revision.mkdir(parents=True)
+        audit = revision/'stage-audit.json'
+        audit.write_text('{}')
+        (revision/'manifest.json').write_text(json.dumps({'compiled':{'nativeStageAudit':audit.name},
+            'frozenArtifactDigests':{audit.name:worker.digest(audit)}}))
         (directory/'worker-parent.json').write_text(json.dumps({'pid':os.getppid(), 'processToken':jobs._token(os.getppid())}))
         (directory/'worker-request.json').write_text(json.dumps(payload))
         observed = []

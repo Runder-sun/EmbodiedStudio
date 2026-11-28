@@ -9,6 +9,138 @@ import { lookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import { ROOT, config, quote, validId } from './config.mjs';
 
+// Both diagnostic modes use the original frozen controller sandbox.
+export async function replayController(projectId, episodeId, behavior, { mode = 'replay', cycles, trialId, revision, taskId, robotSetupRef } = {}) {
+  if (!validId(projectId) || !(validId(episodeId) || ['motion','replay'].includes(mode) && validId(revision) && validId(taskId))) {
+    throw new Error('请选择项目及已发布回合，或为运动诊断选择冻结版本和任务。');
+  }
+  let script = await readFile(path.join(ROOT, 'setup/replay_controller.py'), 'utf8');
+  const devices = (config.gpuDevices || []).filter(device => [0,1,2].includes(device.index));
+  const automatic = devices.length > 1;
+  if (automatic) {
+    const admission = await readFile(path.join(ROOT,'runtime/gpu_reservation.py'));
+    script = "import base64\nADMISSION_SOURCE = base64.b64decode('" + admission.toString('base64') + "')\n" + script;
+  }
+  if (mode === 'motion') {
+    const runner = await readFile(path.join(ROOT, 'setup/motion_diagnostic.py'));
+    script = "import base64\nMOTION_SOURCE = base64.b64decode('" + runner.toString('base64') + "')\n" + script;
+  }
+  const input = JSON.stringify({ root: config.remoteRoot, projectId, episodeId, device: config.remoteGpu ?? config.gpuDevices[0],
+    peakMiB: config.remoteGpuPeakMiB, ...(automatic ? {deviceCandidates:devices} : {}), behavior, mode, cycles, trialId, revision, taskId, robotSetupRef });
+  try {
+    return await singleJsonRemote(quote(config.remotePython) + ' -I -B -c ' + quote(script), input,
+      { timeoutMs: mode === 'motion' ? null : 3600000, maxBytes: 100000, label: mode === 'motion' ? '运动诊断' : '控制程序回放' });
+  } catch (error) {
+    if (mode !== 'motion' || !trialId || !error.message.includes('exitCode=255')) throw error;
+    // SSH may close while the supervisor is publishing its terminal receipt. Never resubmit.
+    for (;;) {
+      const { receipt, supervisorAlive } = await motionStatus(projectId, trialId);
+      if (receipt.wallSeconds !== undefined || !supervisorAlive) {
+        if (['cycle_limit', 'controller_returned', 'failed', 'interrupted'].includes(receipt.status)) return receipt;
+        throw new Error('诊断连接和监督进程已结束，未取得终态回执：' + trialId);
+      }
+      await new Promise(resolve => setTimeout(resolve, 5000));
+    }
+  }
+}
+
+export async function deliveryFilePage(projectId, checksum, offset = 0, member = null) {
+  if (!validId(projectId) || !/^[a-f0-9]{64}$/.test(checksum) || !Number.isSafeInteger(offset) || offset < 0)
+    throw new Error('交付清单查询范围无效');
+  const script = `import hashlib,json,sys
+from pathlib import Path
+q=json.load(sys.stdin)
+root=Path(q['root']).resolve()
+file=root/'projects'/q['project']/'deliveries/artifacts'/q['sha']/'manifest.json'
+if file.resolve()!=file:raise ValueError('invalid manifest path')
+raw=file.read_bytes()
+if hashlib.sha256(raw).hexdigest()!=q['sha']:raise ValueError('frozen manifest changed')
+rows=json.loads(raw)['files']
+result={'found':any(row['path']==q['member'] for row in rows)} if q['member'] is not None else {
+ 'fileCount':len(rows),'offset':q['offset'],'files':rows[q['offset']:q['offset']+100]}
+print(json.dumps(result))`;
+  return singleJsonRemote(quote(config.remotePython)+' -I -B -c '+quote(script),
+    JSON.stringify({root:config.remoteRoot,project:projectId,sha:checksum,offset,member}),
+    {timeoutMs:30000, maxBytes:1024*1024, label:'交付清单读取'});
+}
+
+export async function readComputeInfo(projectId, jobId) {
+  if ((projectId !== undefined || jobId !== undefined) && !(validId(projectId) && validId(jobId))) {
+    throw new Error('作业查询需要工程 ID 和作业 ID。');
+  }
+  const script = await readFile(path.join(ROOT,'setup/compute_info.py'),'utf8');
+  return singleJsonRemote(quote(config.remotePython)+' -I -B -c '+quote(script),
+    JSON.stringify({root:config.remoteRoot,projectId,jobId}), {timeoutMs:30000,maxBytes:1024*1024,label:'计算主机只读查询'});
+}
+
+export async function auditRubric(projectId, episodeId, candidateRubric = null, { target = config } = {}) {
+  if (!validId(projectId) || !validId(episodeId)) throw new Error('请选择项目及已发布回合。');
+  const script = await readFile(path.join(ROOT, 'setup/rubric_audit.py'), 'utf8');
+  return singleJsonRemote('CUDA_VISIBLE_DEVICES= ' + quote(target.remotePython) + ' -I -B -c ' + quote(script),
+    JSON.stringify({ root: target.remoteRoot, projectId, episodeId, candidateRubric }),
+    { timeoutMs: 120000, maxBytes: 4 * 1024 * 1024, label: '评分卡点诊断', target });
+}
+
+export async function motionStatus(projectId, trialId) {
+  if (!validId(projectId) || !/^trial-[a-zA-Z0-9_-]+$/.test(trialId)) throw new Error('运动诊断标识无效。');
+  const script = `import sys,json,pathlib
+q=json.load(sys.stdin)
+root=pathlib.Path(q['root']).resolve()
+d=root/'diagnostics'/'motion-trials'/q['trialId']
+if d.resolve()!=d: raise ValueError('redirected diagnostic directory')
+r=json.loads((d/'receipt.json').read_bytes())
+if r['projectId']!=q['projectId'] or r['kind']!='live_motion_diagnostic': raise ValueError('diagnostic scope mismatch')
+owner=r.get('supervisor',{})
+alive=False
+if owner.get('start') and type(owner.get('pid')) is int:
+    try:
+        fields=(pathlib.Path('/proc')/str(owner['pid'])/'stat').read_text().rsplit(') ',1)[1].split()
+        alive=fields[0]!='Z' and fields[19]==str(owner['start'])
+    except FileNotFoundError: pass
+print(json.dumps(dict(receipt=r,supervisorAlive=alive)))`;
+  return singleJsonRemote(quote(config.remotePython) + ' -I -B -c ' + quote(script),
+    JSON.stringify({ root: config.remoteRoot, projectId, trialId }), { timeoutMs: 30000, maxBytes: 100000, label: '诊断回执读取' });
+}
+
+// Read a complete numeric boundary, including from a still running diagnostic.
+export async function readMotionSample(projectId, trialId, cycle) {
+  if (!validId(projectId) || !/^trial-[a-zA-Z0-9_-]+$/.test(trialId)
+      || cycle !== undefined && (!Number.isSafeInteger(cycle) || cycle < 0)) throw new Error('运动诊断标识或控制周期无效。');
+  const script = `import sys,json,pathlib
+q=json.load(sys.stdin)
+root=pathlib.Path(q['root']).resolve()
+d=root/'diagnostics'/'motion-trials'/q['trialId']
+if d.resolve()!=d: raise ValueError('redirected diagnostic directory')
+receipt=json.loads((d/'receipt.json').read_bytes())
+if receipt['projectId']!=q['projectId'] or receipt['kind']!='live_motion_diagnostic': raise ValueError('diagnostic scope mismatch')
+cycle=q.get('cycle')
+line=None
+trace=d/'trace.jsonl'
+if not trace.exists() or not trace.stat().st_size:
+    print(json.dumps(dict(kind=receipt['kind'],status=receipt['status'],diagnosticRef=receipt['diagnosticRef'],sample=None)))
+    sys.exit(0)
+with trace.open('rb') as rows:
+    for i,row in enumerate(rows):
+        if not row.endswith(b'\\n'): break
+        if cycle is None or i==cycle: line=row
+        if i==cycle: break
+if line is None: raise ValueError('requested control boundary has not been recorded')
+sample=json.loads(line)
+if cycle is not None and sample['cycle']!=cycle: raise ValueError('recorded cycle mismatch')
+io=json.loads((d/'io.json').read_bytes())
+contacts={k:{f:s[f] for f in ('columns','actorPaths','units','frame') if f in s} for k,s in io['streams'].items() if s['source']['reader']=='contact_report'}
+def lossless(value):
+    if isinstance(value,list): return [lossless(v) for v in value]
+    if isinstance(value,dict): return {k:lossless(v) for k,v in value.items()}
+    if type(value) is int and abs(value)>2**53-1: return str(value)
+    return value
+print(json.dumps(dict(kind=receipt['kind'],score=None,diagnosticRef=receipt['diagnosticRef'],contactDefinitions=contacts,
+                      largeIntegerEncoding='decimal_string_above_safe_range',sample=lossless(sample))))`;
+  return singleJsonRemote(quote(config.remotePython) + ' -I -B -c ' + quote(script),
+    JSON.stringify({ root: config.remoteRoot, projectId, trialId, cycle }),
+    { timeoutMs: 60000, maxBytes: 16 * 1024 * 1024, label: '运动诊断采样' });
+}
+
 // Explicit CPU publication; the setup caller holds its affected catalog claim.
 export async function registerAssetCatalog(input, { target = config, signal } = {}) {
   if(typeof input.catalogFile!=='string'||!(target.runtimeMode==='ssh'?path.posix:path).isAbsolute(input.catalogFile))throw new Error('请选择执行主机上的已有目录清单绝对路径。');
@@ -178,7 +310,7 @@ function singleJsonRemote(command, input, { timeoutMs, idleTimeoutMs, progressBy
       else chunks.push(data);
     };
     const resetDeadline = () => {
-      if (failure || closed) return;
+      if (failure || closed || timeoutMs === null && !idleTimeoutMs) return;
       clearTimeout(timer);
       timer = setTimeout(() => stop(new Error(label + '超时')), idleTimeoutMs ?? timeoutMs);
     };
@@ -393,7 +525,8 @@ print(json.dumps({'digest':p['digest'],'retrievalDigest':p['retrievalDigest']}))
 async function runtimePacket(payload, executionDevice, executionGpuPeakMiB, executionAllowGpu3 = false) {
   const cpu = ['health','assets','inspect','job','check','read','list','write'].includes(payload.operation)
     || payload.operation === 'submit' && payload.task?.operation === 'check';
-  const device = cpu ? undefined : executionDevice ?? config.remoteGpu;
+  const devices = (config.gpuDevices || []).filter(item => [0,1,2].includes(item.index));
+  const device = cpu ? undefined : executionDevice ?? (config.gpuDevices?.length > 1 && devices.length ? devices[0] : config.remoteGpu);
   if (!cpu && (!device || !Number.isInteger(device.index) || device.index < 0 || !/^GPU-[a-f0-9-]{36}$/.test(device.uuid || '')))
     throw new Error('请在项目配置中锁定本次执行显卡的编号和UUID');
   const files = {};
@@ -407,11 +540,16 @@ async function runtimePacket(payload, executionDevice, executionGpuPeakMiB, exec
     hash.update(name).update(bytes);
   }
   const request = { ...payload };
+  delete request.deviceCandidates;
   delete request.device;
   delete request.gpuPeakMiB;
   delete request.allowGpu3;
-  if (payload.task) { request.task = { ...payload.task }; delete request.task.device; delete request.task.gpuPeakMiB; delete request.task.allowGpu3; }
+  if (payload.task) { request.task = { ...payload.task }; delete request.task.deviceCandidates; delete request.task.device; delete request.task.gpuPeakMiB; delete request.task.allowGpu3; }
   if (!cpu) { request.device = device; if (request.task) request.task.device = device; }
+  if (!cpu && !executionDevice && devices.length > 1) {
+    request.deviceCandidates = devices;
+    if (request.task) request.task.deviceCandidates = devices;
+  }
   const peak = executionGpuPeakMiB ?? config.remoteGpuPeakMiB;
   if (!cpu && typeof executionAllowGpu3 !== 'boolean') throw new Error('卡 3 授权选项须为布尔值');
   if (!cpu && executionAllowGpu3) {
@@ -607,14 +745,21 @@ if dest.is_symlink(): raise ValueError('project file is a symlink')
 fd,temporary=tempfile.mkstemp(prefix='.trace-sync-',dir=dest.parent)
 try:
     digest=hashlib.sha256();remaining=p['bytes'];last_progress=None
-    with os.fdopen(fd,'wb') as output:
+    with os.fdopen(fd,'w+b') as output:
         prefix=p.get('prefixBytes',0)
         if prefix:
             with os.fdopen(os.open(dest,os.O_RDONLY|os.O_NOFOLLOW),'rb') as source:
                 info=os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_size!=prefix: raise ValueError('trace prefix changed before transfer')
-                for chunk in iter(lambda:source.read(65536),b''):
-                    output.write(chunk);digest.update(chunk);remaining-=len(chunk)
+                import fcntl,errno
+                try: fcntl.ioctl(output.fileno(),getattr(fcntl,'FICLONE',0x40049409),source.fileno())
+                except OSError as error:
+                    if error.errno not in (errno.ENOTTY,errno.EOPNOTSUPP,errno.EXDEV,errno.EINVAL,errno.ENOSYS,errno.EPERM,errno.EACCES): raise
+                    for chunk in iter(lambda:source.read(65536),b''):
+                        output.write(chunk);digest.update(chunk);remaining-=len(chunk)
+                else:
+                    for chunk in iter(lambda:output.read(65536),b''):
+                        digest.update(chunk);remaining-=len(chunk)
             if digest.hexdigest()!=p.get('prefixSha256'): raise ValueError('trace prefix hash differs')
         while remaining:
             chunk=sys.stdin.buffer.read1(min(65536,remaining))
@@ -668,21 +813,19 @@ print(json.dumps(result))`;
       try {
         const info = await source.stat();
         if (!info.isFile() || info.dev !== file.identity.dev || info.ino !== file.identity.ino || info.size < file.bytes) throw new Error('轨迹源文件身份或固定范围已变化');
-        let prefixBytes = 0;
+        let prefixBytes = 0, digest = createHash('sha256');
         if (Number.isSafeInteger(previous?.bytes) && previous.bytes > 0 && previous.bytes <= file.bytes
           && /^[a-f0-9]{64}$/.test(previous.sha256 || '')) {
-          const prefix = createHash('sha256');
-          for await (const chunk of source.createReadStream({ start:0, end:previous.bytes - 1, autoClose:false })) prefix.update(chunk);
-          if (prefix.digest('hex') === previous.sha256) prefixBytes = previous.bytes;
+          for await (const chunk of source.createReadStream({ start:0, end:previous.bytes - 1, autoClose:false })) digest.update(chunk);
+          if (digest.copy().digest('hex') === previous.sha256) prefixBytes = previous.bytes;
+          else digest = createHash('sha256');
         }
         yield Buffer.from(JSON.stringify({ root: config.remoteRoot, projectId, name: file.name,
           bytes: file.bytes, sha256: file.sha256, immutable: file !== trace,
           ...(prefixBytes ? { prefixBytes, prefixSha256:previous.sha256 } : {}) }) + '\n');
-        const digest = createHash('sha256'); let bytes = 0;
-        if (file.bytes) for await (const chunk of source.createReadStream({ start: 0, end: file.bytes - 1, autoClose: false })) {
-          const start = Math.max(0, prefixBytes - bytes);
-          bytes += chunk.length; digest.update(chunk);
-          if (start < chunk.length) yield chunk.subarray(start);
+        let bytes = prefixBytes;
+        if (bytes < file.bytes) for await (const chunk of source.createReadStream({ start: prefixBytes, end: file.bytes - 1, autoClose: false })) {
+          bytes += chunk.length; digest.update(chunk); yield chunk;
         }
         if (bytes !== file.bytes || digest.digest('hex') !== file.sha256) throw new Error('轨迹源文件固定范围摘要已变化');
       } finally { await source.close(); }
@@ -702,7 +845,9 @@ export async function writeRemoteProjectFile(projectId, relative, value, { immut
 
 export async function consumeProducedArtifacts(project, pointer, { job, phase = 'prepare' }) {
   if (!validId(project.id)) throw new Error('产物接收项目无效');
+  if (phase === 'terminal' && !job.producedArtifactsConsumer?.frozenManifestRef) throw new Error('终态核验缺少冻结清单回执');
   const source = await readFile(path.join(ROOT, 'examples/read_delivery.py'), 'utf8');
+  const windowSource = await readFile(path.join(ROOT, 'examples/read_frame_window.py'), 'utf8');
   const evaluator = await readFile(path.join(ROOT, 'examples/evaluate.py'), 'utf8');
   const binding = { projectId: project.id, generationId: job.generationId, requirementVersion: job.requirementVersion,
     requestHash: job.requestHash, sourceHash: job.sourceHash, revision: job.revision,
@@ -713,17 +858,40 @@ p=json.load(sys.stdin)
 os.environ.update(HF_HUB_OFFLINE='1',HF_DATASETS_OFFLINE='1',PYTHONDONTWRITEBYTECODE='1',HF_HOME='/tmp/sceneagent-delivery-readers')
 tools=pathlib.Path(p['root'])/'tools/delivery-readers-v1'
 sys.path[:0]=[str(tools/'harbor-0.24.0-py3-none-any.whl'),str(tools/'robomimic-d309eaecc18acf4152a830a895a6984b8ac71b05')]
+import types
+window=types.ModuleType('trusted_frame_window')
+exec(compile(p['windowSource'],'read_frame_window.py','exec'),window.__dict__)
 scope={'__name__':'trusted_delivery_reader'}
 exec(compile(p['source'],'read_delivery.py','exec'),scope)
-report=scope['consume'](pathlib.Path(p['root'])/'projects'/p['projectId'],p['pointer'],p['binding'],p['episodes'],
-    hashlib.sha256(p['source'].encode()).hexdigest(),p['evaluator'],frozen_ref=p.get('frozenRef'))
+options=dict(window_tools=window,window_digest=hashlib.sha256(p['windowSource'].encode()).hexdigest(),compact=p['compact'])
+if p.get('receiverJob'):
+    reader=scope['prepare_receiver']; options.update(job_id=p['receiverJob'],detach=True,seconds=p['seconds'],cancel=p.get('cancel',False),frozen_ref=p.get('frozenRef'))
+else:
+    reader=scope['consume']; options['frozen_ref']=p.get('frozenRef')
+try:
+    report=reader(pathlib.Path(p['root'])/'projects'/p['projectId'],p['pointer'],p['binding'],p['episodes'],
+        p.get('preparedReader') or hashlib.sha256(p['source'].encode()+bytes(1)+p['windowSource'].encode()+bytes(1)+p['evaluator'].encode()).hexdigest(),
+        p['evaluator'],**options)
+except Exception as error:
+    report={'receiverError':type(error).__name__+': '+str(error)}
 print(json.dumps(report,ensure_ascii=False,allow_nan=False))`;
   return singleJsonRemote(quote(config.remoteRoot + '/envs/delivery-readers-v1/bin/python') + ' -I -B -u -c ' + quote(script),
     JSON.stringify({ root: config.remoteRoot, projectId: project.id, pointer, binding,
+      compact: phase !== 'terminal' || !Array.isArray(job.producedArtifactsConsumer?.files),
       episodes: job.reviewedEpisodes.map(({ episodeId, taskId, use, revision }) => ({ episodeId, taskId, use,
-        ...(job.environmentRefs ? { revision } : {}) })), source, evaluator,
+        ...(job.environmentRefs ? { revision } : {}) })), source, evaluator, windowSource,
+      receiverJob: job.id, cancel:phase === 'cancel_prepare', seconds: job.workerTimeoutSeconds ?? 600,
+      preparedReader: phase === 'terminal' ? job.producedArtifactsConsumer?.consumerDigest : undefined,
       frozenRef: phase === 'terminal' ? job.producedArtifactsConsumer?.frozenManifestRef : undefined }),
-    { timeoutMs: (job.workerTimeoutSeconds ?? 600) * 1000, maxBytes: 64 * 1024 * 1024, label: '生成器产物接收' });
+    { timeoutMs: (job.workerTimeoutSeconds ?? 600) * 1000, maxBytes: 64 * 1024 * 1024, label: '生成器产物接收' }).catch(error => {
+      if (phase !== 'cancel_prepare' && (error.exitUnconfirmed || /SSH exitCode=255|signal=SIG(?:TERM|KILL|HUP)|EPIPE|ECONNRESET|生成器产物接收超时|broken pipe/i.test(error.message))) {
+        error.receiverUnconfirmed = true;
+      }
+      throw error;
+    }).then(report => {
+      if (report?.receiverError) throw new Error(report.receiverError);
+      return report;
+    });
 }
 
 export async function consumeRemoteGeneration(projectId, generationId, consumerSource) {
@@ -737,13 +905,13 @@ def publish(relative,data):
     if dest.exists() and dest.read_bytes()!=data: raise ValueError('immutable generation consumer artifact differs')
     if not dest.exists():
         temp=dest.with_name(dest.name+'.tmp-'+str(os.getpid()));temp.write_bytes(data);os.replace(temp,dest)
-trace_relative,claimed_trace_hash,trace_data=scope['freeze_trace'](project)
+trace_relative,claimed_trace_hash,trace_data=scope['freeze_trace'](project,include_bytes=False)
 frozen=(project/trace_relative).resolve()
 if pathlib.Path(trace_relative).is_absolute() or not frozen.is_relative_to(project.resolve()) or frozen==(project/'generation-trace.jsonl').resolve(): raise ValueError('generation frozen trace scope differs')
-trace_hash=hashlib.sha256(frozen.read_bytes()).hexdigest()
-if trace_hash!=claimed_trace_hash or trace_relative!='consumer-reports/traces/'+trace_hash+'.jsonl': raise ValueError('generation frozen trace hash differs')
-report=scope['consume'](project,p['generationId'],trace_ref=trace_relative)
-if report.get('schema')!='sceneagent-generation-consumer-v2' or report.get('version')!=2: raise ValueError('generation consumer schema differs')
+trace_hash=claimed_trace_hash
+if trace_relative!='consumer-reports/traces/'+trace_hash+'.jsonl': raise ValueError('generation frozen trace hash differs')
+report=scope['consume'](project,p['generationId'],trace_ref=trace_relative,compact=True)
+if report.get('schema')!='sceneagent-generation-consumer-v3' or report.get('version')!=3: raise ValueError('generation consumer schema differs')
 if report.get('projectId')!=p['projectId'] or report.get('generationId')!=p['generationId'] or report.get('traceRef')!=trace_relative: raise ValueError('generation consumer scope differs')
 if report.get('traceHash')!=trace_hash: raise ValueError('generation consumer trace hash differs')
 consumer_digest=hashlib.sha256(p['source'].encode()).hexdigest()

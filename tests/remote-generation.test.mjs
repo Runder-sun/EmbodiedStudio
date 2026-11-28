@@ -194,11 +194,12 @@ test('publication freezes a v2 reference report and returns only small metadata 
   const { root, project, reply, exitCode } = await runPublication(consumer, rows);
   t.after(() => rm(root, { recursive: true, force: true }));
   const summary = await reply;
-  assert.equal(exitCode, 0); assert.equal(summary.schema, 'sceneagent-generation-consumer-v2'); assert.equal(summary.version, 2);
+  assert.equal(exitCode, 0); assert.equal(summary.schema, 'sceneagent-generation-consumer-v3'); assert.equal(summary.version, 3);
   assert.equal(summary.projectId, 'p_test'); assert.equal(summary.generationId, 'g_test'); assert.equal(summary.passed, true);
   assert.equal(summary.samples, undefined); assert.equal(summary.publicInputs, undefined); assert.equal(summary.outcomes, undefined);
   assert.ok(JSON.stringify(summary).length < 3000);
   const report = JSON.parse(await readFile(path.join(root, summary.artifactRef), 'utf8'));
+  assert.equal(report.version, 3); assert.ok(!Object.hasOwn(report.samples[0], 'returned'));
   assert.deepEqual(report.samples[0].outcomeRefs, ['p_test:4']);
   assert.deepEqual(report.samples[0].publicInputRefs, ['p_test:1']);
   assert.equal(report.samples[0].publicInputs, undefined); assert.equal(report.samples[0].outcomes, undefined);
@@ -218,9 +219,9 @@ test('publication rejects a mismatched schema or scope instead of certifying it 
   const rows = [{ type: 'user_message', eventId: 'p_test:1', generationId: 'g_test', message: 'bounded input' }];
   const original = await readFile(new URL('../examples/read_generation.py', import.meta.url), 'utf8');
   for (const fields of ["schema='wrong',version=2,projectId='p_test',generationId='g_test'",
-    "schema='sceneagent-generation-consumer-v2',version=2,projectId='p_other',generationId='g_test'",
-    "schema='sceneagent-generation-consumer-v2',version=2,projectId='p_test',generationId='g_other'"]) {
-    const consumer = original + `\ndef consume(project,generation_id,trace_ref):\n    return dict(${fields},traceHash=hashlib.sha256((project/trace_ref).read_bytes()).hexdigest(),samples=[])\n`;
+    "schema='sceneagent-generation-consumer-v3',version=3,projectId='p_other',generationId='g_test'",
+    "schema='sceneagent-generation-consumer-v3',version=3,projectId='p_test',generationId='g_other'"]) {
+    const consumer = original + `\ndef consume(project,generation_id,trace_ref,*,compact=False):\n    return dict(${fields},traceHash=hashlib.sha256((project/trace_ref).read_bytes()).hexdigest(),samples=[])\n`;
     const { root, reply, exitCode } = await runPublication(consumer, rows);
     t.after(() => rm(root, { recursive: true, force: true }));
     await assert.rejects(reply, /schema|scope/);
@@ -232,7 +233,7 @@ test('publication independently rejects a shared freezer that returns an active 
   const rows = [{ type: 'user_message', eventId: 'p_test:1', generationId: 'g_test', message: 'original input' }];
   const original = await readFile(new URL('../examples/read_generation.py', import.meta.url), 'utf8');
   for (const returned of ["'generation-trace.jsonl',digest,raw", "ref,'0'*64,raw"]) {
-    const consumer = original + `\noriginal_freeze=freeze_trace\ndef freeze_trace(project,trace_ref='generation-trace.jsonl'):\n    ref,digest,raw=original_freeze(project,trace_ref)\n    return ${returned}\n`;
+    const consumer = original + `\noriginal_freeze=freeze_trace\ndef freeze_trace(project,trace_ref='generation-trace.jsonl',**options):\n    ref,digest,raw=original_freeze(project,trace_ref,**options)\n    return ${returned}\n`;
     const { root, reply, exitCode } = await runPublication(consumer, rows);
     t.after(() => rm(root, { recursive: true, force: true }));
     await assert.rejects(reply, /scope|hash/);

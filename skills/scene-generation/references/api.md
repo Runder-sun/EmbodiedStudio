@@ -425,3 +425,22 @@ The reviewer may include requirements, views, rubrics, issues, resolvedIssues, e
 Submit `review={threadId,turnId,itemId}` to `project_deliver`, pointing to the direct child reviewer's final pass in its latest completed turn. The host verifies native identity, direct parent/role, latest completed turn, final pointer, current binding, and selected executions. It does not require a complete MCP image-view completion notification. Unrelated sessions in the same directory, self-authored pass files, and historical passes cannot replace a current native receipt.
 
 Match selected executions to completed rollout jobs from the same generation and revision. Within the requested scope, technical consumers verify publication manifests, applicable frozen behavior/verification and scoring sources, actual records and clocks, arrays and media, same-fact scoring, and eligibility for successful uses. Reading a review receipt does not establish successful consumption. Changes to source, requirements, revision, selected executions, or uses require review. New records do not silently enter an older request. Use a new requestId for a deliberate new delivery attempt and retain past failures. During preparation, submission, and finalization, reread only the selected latest native receipt and retain the existing small `.trace/inputs` receipt and digest. Report read/connection failures without accepting cached passes or reconstructing the entire review history. Announce completion only after all requested consumers pass and accepted is saved durably.
+
+## Diagnostics and recovery
+
+Run the following commands from the workspace. Supply paths to all required behavior or rubric helpers.
+
+| Command after `npm run --silent scene --` | Result |
+| --- | --- |
+| `compute-info [PROJECT JOB]` | Inspect SDK, devices and reservations, or inspect the selected job. The worker memory high-water mark is sampled in MiB. |
+| `replay PROJECT EPISODE EXPERT [HELPERS...]` | Compare candidate actions on recorded observations. To select a compatible episode use `--revision REV --task TASK` and, for a separate robot installation, `--robot-setup-ref REF`. |
+| `motion-probe PROJECT EPISODE [--cycles N] [EXPERT HELPERS...]` | Execute a numerical physics diagnostic from the frozen initial state. Use `motion-sample PROJECT DIAGNOSTIC [CYCLE]` to inspect a sample. |
+| `rubric-audit PROJECT EPISODE [RUBRIC HELPERS...]` | Inspect `detailStats`, `nearMisses` and `topBlockers`; compare a candidate against the same recorded facts. |
+
+Use `runtime.rubric_helpers` for quaternion angles, pose drift windows, contact pairs and contact connectivity. Resolve actor paths against the frozen `runtimeContext`. Preserve required outcomes and ordering when testing for false positives. Include physically valid alternative motions and normal solver noise when testing for false negatives. A rubric can implement `select_arrays(task, facts, state)` to select the referenced arrays its evaluation needs from that step.
+
+For repeated `status` or `wait` operations, carry forward the cursor and use the previous receipt digest as `knownReceipt`. Check `notModified` before fetching the same result again. Rollouts accept an integer `pngCompressionLevel` from 0 to 9 on supported frozen runtimes (default 6). Lower values can increase storage.
+
+Independent jobs with explicit, different published revisions can run concurrently in the same project. Use their individual request IDs, job IDs and artifact references. Compute workers still use device UUIDs and shared memory admission. If a failed rollout has a sealed candidate, a supervisor-observed clean exit and matching frozen inputs, call `job(action="retry_verification", jobId=JOB, requestId=RETRY_ID)`. Reuse that retry ID after a lost connection. Verification runs on the original records and preserves the previous failure and timings.
+
+The workspace shortcut `npm run scene -- rollout PROJECT [TASK] [--cycles N]` starts a motion diagnostic. Add `--record` to request a complete scored and recorded rollout. For multi-room work, retain the existing per-room layout and independent review requirements when a revision or behavior is reused.

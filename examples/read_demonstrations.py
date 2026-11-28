@@ -8,10 +8,11 @@ from pathlib import Path
 from copy import deepcopy
 import json
 import hashlib
+import inspect
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from runtime.records import load_batch, validate_protocol, validate_publication, validate_camera_frames, has_control_ports
+from runtime.records import read_transitions, load_batch, validate_protocol, validate_publication, validate_camera_frames, has_control_ports
 
 
 def _digest(path):
@@ -61,7 +62,11 @@ def _load(directory):
         raise ValueError('demonstration I/O differs from its frozen environment')
     if not has_control_ports(build['io']) or manifest.get('executionKind') != 'actuator_physics_native':
         raise ValueError('robot demonstration requires actual frozen control ports and actuator execution')
-    batch = load_batch(directory, io=build['io'])
+    # Older frozen readers may predate the shared parse argument.
+    shared = ('_transitions' in inspect.signature(load_batch).parameters
+              and '_transitions' in inspect.signature(_verify_media).parameters)
+    parsed = {'_transitions':read_transitions(directory)} if shared else {}
+    batch = load_batch(directory, io=build['io'], **parsed)
     if (not isinstance(batch['task'], dict) or batch['task'].get('id') != manifest['taskId']
             or not isinstance(batch['task'].get('instruction'), str) or not isinstance(batch['task'].get('bindings'), dict)):
         raise ValueError('demonstration lacks its frozen task semantics')
@@ -84,7 +89,7 @@ def _load(directory):
     frames = {frame['index']: frame for frame in trajectory['frames']}
     if len(frames) != len(trajectory['frames']):
         raise ValueError('duplicate camera frame index')
-    _verify_media(directory, manifest, trajectory, root=root, world=world, task=task)
+    _verify_media(directory, manifest, trajectory, root=root, world=world, task=task, **parsed)
     for observation in batch['structuredObservations'] + batch['structuredNextObservations']:
         validate_camera_frames(observation, batch['recording'], frames, physics_rate_hz=batch['io']['clock']['physicsRateHz'])
     for row in batch['transitions']:

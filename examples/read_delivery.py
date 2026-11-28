@@ -1,11 +1,13 @@
 """Read producer-owned exports. No conversion, installation or task-quality decision."""
 from pathlib import Path
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import stat
+import sys
 import tempfile
 import subprocess
 from contextlib import contextmanager
@@ -237,20 +239,93 @@ def _generation_archives(directory, manifest, project=None):
     return closure
 
 
-def verify(directory, sha256, binding, episodes):
+def _file_stamp(info):
+    return [info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+
+
+def verify(directory, sha256, binding, episodes, *, project=None, witnesses=None):
     manifest = _manifest(directory, sha256, binding, episodes)
     for row in manifest['files']:
-        value = hashlib.sha256()
-        with open_plain(directory, row['path']) as stream:
-            if os.fstat(stream.fileno()).st_size != row['bytes']:
-                raise ValueError('produced file size differs: '+row['path'])
-            for block in iter(lambda: stream.read(1024*1024), b''): value.update(block)
-        if value.hexdigest() != row['sha256']: raise ValueError('produced file differs: '+row['path'])
-    _generation_archives(directory, manifest)
+        name = row['path']
+        with open_plain(directory,name) as stream:
+            stamp = _file_stamp(os.fstat(stream.fileno()))
+            if stamp[2] != row['bytes']:
+                raise ValueError('produced file size differs: '+name)
+            if witnesses is None or witnesses.get(name) != stamp:
+                value = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024*1024), b''): value.update(block)
+                if value.hexdigest() != row['sha256']: raise ValueError('produced file differs: '+name)
+            if _file_stamp(os.fstat(stream.fileno())) != stamp or _file_stamp((directory/name).lstat()) != stamp:
+                raise ValueError('produced file changed during verification: '+name)
+            if witnesses is not None: witnesses[name] = stamp
+    _generation_archives(directory, manifest, project)
     return manifest
 
 
-def freeze(project, pointer, binding, episodes):
+def copy_verified_input(incoming, outgoing, expected):
+    """Clone extents when supported. A producer can still edit its working copy independently."""
+    import fcntl
+    before = os.fstat(incoming.fileno())
+    if not stat.S_ISREG(before.st_mode) or before.st_size != expected['bytes']:
+        raise ValueError('produced source is not the declared regular file')
+    cloned = False
+    if outgoing is not None and sys.platform.startswith('linux'):
+        try:
+            fcntl.ioctl(outgoing.fileno(), getattr(fcntl, 'FICLONE', 0x40049409), incoming.fileno())
+            cloned = True
+        except OSError as error:
+            if error.errno not in (errno.ENOTTY, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL, errno.ENOSYS):
+                raise
+    value = hashlib.sha256()
+    stream = outgoing if cloned else incoming
+    for block in iter(lambda: stream.read(1024*1024), b''):
+        value.update(block)
+        if outgoing is not None and not cloned:
+            outgoing.write(block)
+    after = os.fstat(incoming.fileno())
+    identity = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if identity(before) != identity(after) or value.hexdigest() != expected['sha256']:
+        raise ValueError('produced file changed during freeze: '+expected['path'])
+
+
+def prior_delivery_files(parent):
+    """Use the newest independently frozen manifest as a sharing hint."""
+    for directory in sorted((p for p in parent.iterdir() if re.fullmatch('[a-f0-9]{64}',p.name)
+                             and p.is_dir() and not p.is_symlink()), key=lambda p:p.stat().st_mtime_ns, reverse=True):
+        try:
+            with open_plain(directory,'manifest.json') as stream:
+                raw = stream.read()
+            if hashlib.sha256(raw).hexdigest() != directory.name:
+                continue
+            return {(row['sha256'],row['bytes']):(directory,row['path'])
+                    for row in json.loads(raw)['files']}
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return {}
+
+
+def link_verified_delivery_file(candidate, target, row, mode):
+    if candidate is None:
+        return False
+    try:
+        old = plain(*candidate)
+        info = old.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != row['bytes'] or stat.S_IMODE(info.st_mode) != mode:
+            return False
+        os.link(old,target,follow_symlinks=False)
+    except (ValueError, FileNotFoundError):
+        return False
+    except OSError as error:
+        if error.errno in (errno.EOPNOTSUPP, errno.EACCES, errno.EPERM, errno.EMLINK, errno.EXDEV):
+            return False
+        raise
+    if not target.is_symlink() and digest(target) == row['sha256']:
+        return True
+    target.unlink()
+    return False
+
+
+def freeze(project, pointer, binding, episodes, *, staging=None, witnesses=None, journal=None):
     """Copy only a declared closure; large arrays and videos never enter host memory."""
     if not re.fullmatch('[a-f0-9]{64}', pointer.get('sha256', '')):
         raise ValueError('invalid produced manifest digest')
@@ -263,35 +338,85 @@ def freeze(project, pointer, binding, episodes):
         raise ValueError('produced manifest digest differs')
     destination = project/'deliveries/artifacts'/pointer['sha256']
     if destination.exists():
-        manifest = verify(destination, pointer['sha256'], binding, episodes)
-        _generation_archives(destination, manifest, project)
+        manifest = verify(destination, pointer['sha256'], binding, episodes, project=project, witnesses=witnesses)
         return destination, manifest
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix='.freeze-', dir=destination.parent))
+    temporary = staging or Path(tempfile.mkdtemp(prefix='.freeze-', dir=destination.parent))
+    if staging is not None:
+        temporary.mkdir(mode=0o700, exist_ok=True)
+        if temporary.is_symlink(): raise ValueError('invalid receiver staging directory')
     try:
-        (temporary/'manifest.json').write_bytes(data)
+        manifest_path = plain(temporary,'manifest.json')
+        if manifest_path.exists() and manifest_path.read_bytes() != data:
+            manifest_path.unlink()
+        if not manifest_path.exists():
+            with manifest_path.open('xb') as stream: stream.write(data)
         manifest = _manifest(temporary, pointer['sha256'], binding, episodes)
+        copies = {}
+        previous = prior_delivery_files(destination.parent)
+        frozen_mode = stat.S_IMODE((temporary/'manifest.json').stat().st_mode)
+        def remember(row, target):
+            if witnesses is None: return
+            stamp = _file_stamp(target.lstat())
+            if journal is not None and row['bytes'] >= 1024*1024 and witnesses.get(row['path']) != stamp:
+                with open_plain(temporary,row['path']) as member:
+                    os.fsync(member.fileno())
+                    if _file_stamp(os.fstat(member.fileno())) != stamp:
+                        raise ValueError('staged member changed: '+row['path'])
+                journal.write((json.dumps([row['path'],stamp])+'\n').encode())
+                journal.flush()
+                os.fsync(journal.fileno())
+            witnesses[row['path']] = stamp
+
         for row in manifest['files']:
-            target = temporary/row['path']; target.parent.mkdir(parents=True, exist_ok=True)
-            value = hashlib.sha256()
-            with open_plain(project, str(source_prefix/row['path'])) as incoming, target.open('xb') as outgoing:
-                before = os.fstat(incoming.fileno())
-                if not stat.S_ISREG(before.st_mode) or before.st_size != row['bytes']:
-                    raise ValueError('produced source is not the declared regular file')
-                for block in iter(lambda: incoming.read(1024*1024), b''):
-                    value.update(block); outgoing.write(block)
-                after = os.fstat(incoming.fileno())
-            identity = lambda value: (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-            if identity(before) != identity(after) or value.hexdigest() != row['sha256']:
-                raise ValueError('produced file changed during freeze: '+row['path'])
+            target = plain(temporary, row['path'])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            key = (row['sha256'], row['bytes'])
+            if staging is not None and target.exists():
+                with open_plain(temporary,row['path']) as staged:
+                    stamp = _file_stamp(os.fstat(staged.fileno()))
+                    try:
+                        if not witnesses or witnesses.get(row['path']) != stamp:
+                            copy_verified_input(staged,None,row)
+                    except ValueError:
+                        target.unlink()
+                    else:
+                        copies.setdefault(key,target)
+                        remember(row,target)
+                        continue
+            with open_plain(project, str(source_prefix/row['path'])) as incoming:
+                if key in copies:
+                    copy_verified_input(incoming, None, row)
+                    try:
+                        os.link(copies[key], target)
+                    except OSError as error:
+                        if error.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.EMLINK, errno.EXDEV):
+                            raise
+                        shutil.copyfile(copies[key], target)
+                elif link_verified_delivery_file(previous.get(key), target, row, frozen_mode):
+                    copy_verified_input(incoming,None,row)
+                else:
+                    with target.open('x+b') as outgoing:
+                        copy_verified_input(incoming, outgoing, row)
+            copies.setdefault(key,target)
+            remember(row,target)
+        if staging is not None:
+            declared = {row['path'] for row in manifest['files']} | {'manifest.json'}
+            if any(p.is_symlink() or p.is_file() and p.relative_to(temporary).as_posix() not in declared
+                   for p in temporary.rglob('*')):
+                raise ValueError('unexpected receiver staging file')
         _generation_archives(temporary, manifest, project)
-        if destination.exists():
-            verify(destination, pointer['sha256'], binding, episodes)
-        else:
+        try:
             temporary.rename(destination)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY):
+                raise
+            if witnesses is not None: witnesses.clear()
+            verify(destination, pointer['sha256'], binding, episodes, witnesses=witnesses)
+            if staging is not None: shutil.rmtree(temporary)
         return destination, manifest
     finally:
-        if temporary.exists(): shutil.rmtree(temporary)
+        if staging is None and temporary.exists(): shutil.rmtree(temporary)
 
 
 def validate_training_row(row, event_ids):
@@ -341,7 +466,215 @@ def validate_training_row(row, event_ids):
                 raise ValueError('invalid training image URL content')
 
 
-def read_formats(directory, manifest, evaluator_source, *, project=None):
+def _frame_selection(space, shape):
+    import h5py
+    import math
+    if space.get_select_type() != h5py.h5s.SEL_HYPERSLABS or not space.is_regular_hyperslab():
+        raise ValueError('HDF5 frame view requires a regular frame selection')
+    lo, hi = space.get_select_bounds()
+    if (len(lo) != 4 or lo[1:] != (0,0,0) or tuple(x+1 for x in hi[1:]) != shape[1:]
+            or hi[0] >= shape[0]):
+        raise ValueError('HDF5 frame selection outside complete image planes')
+    start, stride, count, block = space.get_regular_hyperslab()
+    if count[0] == 1 or block[0] == stride[0]:
+        step = 1
+    elif block[0] == 1:
+        step = stride[0]
+    else:
+        raise ValueError('unsupported blocked virtual frame selection')
+    positions = range(lo[0], hi[0]+1, step)
+    if space.get_select_npoints() != len(positions)*math.prod(shape[1:]):
+        raise ValueError('HDF5 frame selection has holes')
+    return positions
+
+
+def _physical_frames(hdf, mapping, view):
+    import h5py
+    if mapping.file_name != '.' or '%' in mapping.dset_name or not mapping.dset_name.startswith('/'):
+        raise ValueError('HDF5 frame view requires a same-file source')
+    target = hdf
+    for part in mapping.dset_name[1:].split('/'):
+        if not isinstance(target, h5py.Group) or not isinstance(target.get(part, getlink=True), h5py.HardLink):
+            raise ValueError('HDF5 frame source must be a physical internal dataset')
+        target = target[part]
+    if (not isinstance(target,h5py.Dataset) or target.is_virtual or target.external
+            or target.dtype != view.dtype or target.shape[1:] != view.shape[1:]):
+        raise ValueError('HDF5 frame source differs from the declared pixels')
+    return target
+
+
+def _validate_frame_view(hdf, view):
+    import h5py
+    import numpy as np
+    parts = view.name.split('/')
+    if (len(parts)!=5 or parts[1]!='data' or parts[3] not in ('obs','next_obs')
+            or view.ndim!=4 or not all(view.shape) or view.dtype.name!='uint8' or view.shape[-1]!=3):
+        raise ValueError('invalid HDF5 episode RGB view')
+    demo, key, offset = hdf['/data/'+parts[2]], parts[4], int(parts[3]=='next_obs')
+    if 'frame_sources' in demo and not isinstance(demo['frame_sources'],h5py.Group):
+        raise ValueError('frame_sources must be a physical HDF5 group')
+    compact = 'frame_sources' in demo and key in demo['frame_sources']
+    maps = view.virtual_sources()
+    period = len(maps)
+    n = len(view)
+    if not 1 <= period <= n or not compact and period != 1:
+        raise ValueError('invalid number of frame selections')
+    if compact:
+        if not isinstance(demo.get('frame_indices'),h5py.Group):
+            raise ValueError('missing source-frame index group')
+        indices = demo['frame_indices'][key]
+        if not isinstance(indices,h5py.Dataset) or indices.shape != (n+1,) or indices.dtype.kind not in 'iu' or indices.is_virtual or indices.external:
+            raise ValueError('invalid physical source-frame indices')
+    seen = set()
+    for mapping in maps:
+        target = _physical_frames(hdf, mapping, view)
+        v = _frame_selection(mapping.vspace,view.shape)
+        s = _frame_selection(mapping.src_space,target.shape)
+        if (v.start in seen or v.start >= period or v != range(v.start,n,period)
+                or s.step != 1 or len(v) != len(s)):
+            raise ValueError('frame views require complete non-overlapping clock phases')
+        seen.add(v.start)
+        if compact:
+            if target.id != demo['frame_sources'][key].id:
+                raise ValueError('frame view references another pixel source')
+            for pos in range(0,len(v),4096):
+                size = min(4096,len(v)-pos)
+                first = offset+v[pos]
+                values = indices[first:first+period*size:period]
+                if not np.array_equal(values,np.arange(s[pos],s[pos]+size)):
+                    raise ValueError('frame mapping differs from the source-frame indices')
+        elif s.start != offset or len(target) != n+1:
+            raise ValueError('HDF5 view differs from the contiguous observation boundary')
+    return parts, target
+
+
+def validate_hdf_storage(hdf):
+    """Validate internal RGB views before allowing training libraries to read pixels."""
+    import h5py
+    seen = set()
+    pairs, soft_links, views = {}, [], []
+    def walk(group):
+        if group.id in seen:
+            return
+        seen.add(group.id)
+        for key in group:
+            link = group.get(key, getlink=True)
+            if isinstance(link, h5py.ExternalLink):
+                raise ValueError('HDF5 delivery requires internal datasets')
+            if isinstance(link, h5py.SoftLink):
+                soft_links.append((group,key))
+                continue
+            child = group[key]
+            if child.file.id != hdf.id:
+                raise ValueError('HDF5 link leaves this file')
+            if isinstance(child, h5py.Group):
+                walk(child)
+            elif child.external:
+                raise ValueError('HDF5 external storage is outside the declared closure')
+            elif child.is_virtual:
+                views.append(child)
+    walk(hdf)
+    # Resolve aliases only after every reachable hard-linked group has been checked.
+    for group, key in soft_links:
+        obj = group.get(key)
+        if obj is None or obj.file.id != hdf.id:
+            raise ValueError('HDF5 soft link does not resolve inside the file')
+    for child in views:
+        parts, target = _validate_frame_view(hdf, child)
+        pairs.setdefault((parts[2],parts[4]), {})[parts[3]] = target.id
+    if any(set(sides) != {'obs','next_obs'} or sides['obs'] != sides['next_obs'] for sides in pairs.values()):
+        raise ValueError('HDF5 boundary views must share one real frame sequence')
+    return bool(pairs)
+
+
+def _check_frame_sources(project, row, demo, declarations, window_tools):
+    """Bind training pixels and clock phases to the selected native episode."""
+    import io
+    import numpy as np
+    from PIL import Image
+    episode_id = row['episodeId']
+    if project is None or relative(episode_id).parts != (episode_id,):
+        raise ValueError('source-frame verification requires its original episode')
+    episode = project/'episodes'/episode_id
+    with open_plain(project, 'episodes/'+episode_id+'/manifest.json') as stream:
+        data = stream.read()
+    src = json.loads(data)
+    manifest_ref = 'projects/'+project.name+'/episodes/'+episode_id+'/manifest.json'
+    if (src.get('projectId') != project.name or src.get('episodeId') != episode_id
+            or src.get('taskId') != row['taskId'] or src.get('revision') != row.get('revision')
+            or src['artifacts']['manifest'] != manifest_ref or src.get('controlCycles') != row['steps']):
+        raise ValueError('source-frame episode identity or cycle count differs')
+    job = src['publicationJobId']
+    if relative(job).parts != (job,):
+        raise ValueError('invalid source publication job')
+    for name in ('status','result'):
+        with open_plain(project.parent.parent,'jobs/'+job+'/'+name+'.json') as stream:
+            receipt = json.load(stream)
+        if name == 'status' and (receipt.get('state')!='completed' or receipt.get('jobId')!=job):
+            raise ValueError('source-frame episode is not published')
+        if name == 'result' and receipt.get('publicationArtifactDigests',{}).get(manifest_ref)!=hashlib.sha256(data).hexdigest():
+            raise ValueError('source-frame episode manifest differs from published bytes')
+
+    n = row['steps']
+    previous, ordinal, clocks = {}, {}, {}
+    for key in demo['frame_sources']:
+        spec = declarations[key]
+        if (not isinstance(spec,dict) or not isinstance(spec.get('cameraId'),str)
+                or not isinstance(spec.get('clockKey'),str) or '/' in spec['clockKey']):
+            raise ValueError('invalid camera or clock declaration')
+        for side in ('obs','next_obs'):
+            clock = demo[side][spec['clockKey']]
+            if clock.shape != (n,3) or clock.dtype.kind not in 'iu' or clock.is_virtual or clock.external:
+                raise ValueError('source clock must store three native integer ticks per sample')
+            clocks[key,side] = clock
+        ordinal[key] = -1
+    raw = hashlib.sha256()
+    with open_plain(episode,'transitions.jsonl') as stream:
+        for i in range(n):
+            line = stream.readline();raw.update(line)
+            cycle = json.loads(line)
+            if cycle['cycleId'] != i:
+                raise ValueError('source control cycle differs from training row')
+            if i % 256 == 0:
+                chunk = {k:v[i:i+256] for k,v in clocks.items()}
+                indices = {k:demo['frame_indices'][k][i:i+257] for k in ordinal}
+            for offset,(side,boundary) in enumerate((('obs','observation'),('next_obs','nextObservation'))):
+                state = cycle[boundary]
+                for key in ordinal:
+                    cam = declarations[key]['cameraId']
+                    frame = state['cameraFrames'][cam]
+                    identity = (frame['frameIndex'],frame['physicsStep'],frame['sha256'])
+                    expected = (state['physicsStep'],*identity[:2])
+                    if (frame['cameraId'] != cam or tuple(chunk[key,side][i%256]) != expected
+                            or frame['path'] != f"frames/{cam}/{identity[0]:06d}.png"):
+                        raise ValueError('training clock differs from the authorized source frame')
+                    if previous.get(key) != identity:
+                        if key in previous and (offset==0 or identity[0] <= previous[key][0] or identity[1] <= previous[key][1]):
+                            raise ValueError('source frame discontinuity at observation boundary')
+                        ordinal[key] += 1
+                        with open_plain(episode,frame['path']) as picture:
+                            encoded = picture.read()
+                        if hashlib.sha256(encoded).hexdigest() != identity[2]:
+                            raise ValueError('recorded image differs from its digest')
+                        with Image.open(io.BytesIO(encoded)) as image:
+                            if not np.array_equal(np.asarray(image.convert('RGB')),demo['frame_sources'][key][ordinal[key]]):
+                                raise ValueError('physical training pixels differ from the real source frame')
+                        previous[key] = identity
+                    if int(indices[key][i%256+offset]) != ordinal[key]:
+                        raise ValueError('training window index differs from the real frame clock')
+        if stream.read(1) or raw.hexdigest() != src['artifactDigests']['transitions']:
+            raise ValueError('source transitions differ from the published episode')
+    for key,last in ordinal.items():
+        if last+1 != len(demo['frame_sources'][key]):
+            raise ValueError('unused or missing source frames')
+        for start in {0,max(0,n-8)}:
+            stop = min(start+8,n)
+            before,after = window_tools.read_frame_window(demo,key,start,stop)
+            if not np.array_equal(before,demo['obs'][key][start:stop]) or not np.array_equal(after,demo['next_obs'][key][start:stop]):
+                raise ValueError('training window differs from its standard HDF5 views')
+
+
+def read_formats(directory, manifest, evaluator_source, *, project=None, window_tools=None, window_digest=None):
     """Official readers consume local bytes; producer self-reported passes are ignored."""
     from importlib.metadata import version
 
@@ -459,20 +792,7 @@ def read_formats(directory, manifest, evaluator_source, *, project=None):
                 raise ValueError('LeRobot episode or step count differs from the source mapping')
             hdf5_path = file(group['hdf5'])
             with h5py.File(hdf5_path, 'r') as hdf:
-                visited = set()
-                def reject_external(group):
-                    identity = hash(group.id)
-                    if identity in visited: return
-                    visited.add(identity)
-                    for key in group:
-                        link = group.get(key, getlink=True)
-                        if isinstance(link, h5py.ExternalLink):
-                            raise ValueError('HDF5 delivery requires internal datasets')
-                        child = group[key]
-                        if isinstance(child, h5py.Group): reject_external(child)
-                        elif child.is_virtual or child.external:
-                            raise ValueError('HDF5 external storage is outside the declared closure')
-                reject_external(hdf)
+                has_frame_views = validate_hdf_storage(hdf)
                 if set(hdf['data']) != {row['hdf5Demo'] for row in rows}:
                     raise ValueError('HDF5 episodes differ from source mapping')
                 for row in rows:
@@ -481,6 +801,22 @@ def read_formats(directory, manifest, evaluator_source, *, project=None):
                             or len(demo['actions']) != row['steps'] or demo.attrs['num_samples'] != row['steps']
                             or set(demo['obs']) != set(mapping['hdf5Obs'])):
                         raise ValueError('HDF5 sample or observation mapping differs')
+                    if 'frame_sources' in demo:
+                        keys = set(demo['frame_sources'])
+                        specs = mapping.get('compactCameras', {})
+                        if (not keys or keys != set(demo['frame_indices']) or not keys.issubset(specs)
+                                or any(mapping['hdf5Obs'].get(k) != 'rgb' or not demo['obs'][k].is_virtual
+                                       or not demo['next_obs'][k].is_virtual for k in keys)):
+                            raise ValueError('compact RGB sources lack paired views and camera mappings')
+                        if window_tools is None:
+                            if __package__:
+                                from . import read_frame_window as window_tools
+                            else:
+                                import read_frame_window as window_tools
+                            window_digest = digest(Path(window_tools.__file__))
+                        if digest(file(group['frameWindowReader'])) != window_digest:
+                            raise ValueError('packaged training window reader differs from the qualified reader')
+                        _check_frame_sources(project,row,demo,specs,window_tools)
                     if not np.isfinite(demo['actions'][0]).all():
                         raise ValueError('HDF5 action sample is nonfinite')
             specs = {}
@@ -488,7 +824,7 @@ def read_formats(directory, manifest, evaluator_source, *, project=None):
             ObsUtils.initialize_obs_utils_with_obs_specs({'obs': specs})
             sequence = SequenceDataset(hdf5_path=str(hdf5_path), obs_keys=list(mapping['hdf5Obs']),
                 action_keys=('actions',), action_config={'actions': {'normalization': None}},
-                dataset_keys=(), load_next_obs=False, hdf5_cache_mode=None,
+                dataset_keys=(), load_next_obs=has_frame_views, hdf5_cache_mode=None,
                 hdf5_normalize_obs=False, hdf5_use_swmr=False, frame_stack=1, seq_length=1,
                 pad_frame_stack=True, pad_seq_length=True)
             try:
@@ -505,7 +841,8 @@ def read_formats(directory, manifest, evaluator_source, *, project=None):
                     raise ValueError('HDF5 SequenceDataset sample is invalid')
             finally:
                 sequence.close_and_delete_hdf5_handle()
-            groups.append(dict(episodes=ids, samples=len(data), readers=['LeRobotDataset', 'robomimic.SequenceDataset']))
+            groups.append(dict(episodes=ids, samples=len(data), readers=['LeRobotDataset', 'robomimic.SequenceDataset'],
+                               **({'sourceFrameVerification':True} if mapping.get('compactCameras') else {})))
         if seen != selected: raise ValueError('selected episodes lack both robot formats')
 
         checks['libraries'].update({name: version(name) for name in ('lerobot', 'h5py')})
@@ -525,25 +862,36 @@ def read_formats(directory, manifest, evaluator_source, *, project=None):
     return checks
 
 
-def consume(project, pointer, binding, episodes, consumer_digest, evaluator_source, *, frozen_ref=None):
+def consume(project, pointer, binding, episodes, consumer_digest, evaluator_source, *, frozen_ref=None, window_tools=None, window_digest=None, compact=False, prepared=None):
+    if not re.fullmatch('[0-9a-f]{64}', consumer_digest):
+        raise ValueError('invalid format reader digest')
     if frozen_ref is None:
-        directory, manifest = freeze(project, pointer, binding, episodes)
+        directory, manifest = prepared or freeze(project, pointer, binding, episodes)
         # Some upstream readers print progress. Keep the transport reply a single JSON object.
         import contextlib
         import sys
         with contextlib.redirect_stdout(sys.stderr):
-            checks = read_formats(directory, manifest, evaluator_source, project=project)
+            checks = read_formats(directory, manifest, evaluator_source, project=project, window_tools=window_tools, window_digest=window_digest)
         report = dict(schema='sceneagent-produced-consumption-v1', passed=True, consumerDigest=consumer_digest,
                       binding=binding, episodes=episodes, checks=checks)
         report_name = 'read-'+consumer_digest+'.json'
-        (directory/report_name).write_text(json.dumps(report, ensure_ascii=False, allow_nan=False))
+        raw_report = json.dumps(report,ensure_ascii=False,allow_nan=False).encode()
+        with tempfile.NamedTemporaryFile(dir=directory,delete=False) as temp:
+            pending = Path(temp.name)
+            try:
+                temp.write(raw_report)
+                temp.flush()
+                os.replace(pending,directory/report_name)
+            finally:
+                pending.unlink(missing_ok=True)
     else:
         expected = Path('projects')/project.name/'deliveries/artifacts'/pointer['sha256']/'manifest.json'
         if relative(frozen_ref) != expected: raise ValueError('frozen produced manifest scope differs')
         directory = project/'deliveries/artifacts'/pointer['sha256']
         manifest = verify(directory, pointer['sha256'], binding, episodes)
         report_name = 'read-'+consumer_digest+'.json'
-        report = json.loads(plain(directory, report_name).read_text())
+        raw_report = plain(directory, report_name).read_bytes()
+        report = json.loads(raw_report)
         if (report.get('consumerDigest') != consumer_digest or report.get('binding') != binding
                 or report.get('episodes') != episodes or report.get('passed') is not True):
             raise ValueError('frozen format consumption report differs')
@@ -555,8 +903,168 @@ def consume(project, pointer, binding, episodes, consumer_digest, evaluator_sour
     outputs = required_outputs(binding)
     products = {key: manifest['products'][key] for output, key in (('generation', 'generation'),
         ('demonstrations', 'robot'), ('evaluation', 'environment')) if output in outputs}
+    if compact:
+        report = {k:v for k,v in report.items() if k != 'checks'}
+        file_info = {'fileCount': len(manifest['files']), 'totalBytes': sum(row['bytes'] for row in manifest['files']),
+                     'reportSha256': hashlib.sha256(raw_report).hexdigest()}
+    else:
+        file_info = {'files': [dict(artifactRef=prefix+'/'+row['path'], bytes=row['bytes'], sha256=row['sha256'])
+                               for row in manifest['files']]}
     return {**report, **pointer, 'frozenManifestRef': prefix+'/manifest.json',
             **({'environmentRoot': prefix+'/'+products['environment']['root']} if 'evaluation' in outputs else {}),
             'products': references(products), 'artifactRef': prefix+'/'+report_name,
-            'files': [dict(artifactRef=prefix+'/'+row['path'], bytes=row['bytes'], sha256=row['sha256'])
-                      for row in manifest['files']]}
+            **file_info}
+
+
+def _receiver_save(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            json.dump(value, stream, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(pending, path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def _reader_environment():
+    from importlib.metadata import Distribution
+    # Search installed directories separately from wheels. importlib's cached ZIP
+    # handles must not share a file offset between a polling parent and its reader.
+    directories = [entry for entry in sys.path if Path(entry).is_dir()]
+    versions = {}
+    for name in ('harbor','pydantic','h5py','numpy','pillow','lerobot','robomimic','torch','datasets','av'):
+        dist = next(iter(Distribution.discover(name=name,path=directories)),None)
+        versions[name] = dist.version if dist else None
+    for entry in map(Path,sys.path):
+        if entry.suffix == '.whl' and entry.is_file():
+            versions[entry.name] = digest(entry)
+        dataset = entry/'robomimic/utils/dataset.py'
+        if dataset.is_file() and 'robomimic_reader_sha256' not in versions:
+            versions['robomimic_reader_sha256'] = digest(dataset)
+    return versions
+
+
+def _resume_freeze(base, project, pointer, binding, episodes):
+    sha = pointer['sha256']
+    checkpoint = base/'frozen-files.json'
+    witnesses = json.loads(checkpoint.read_bytes()) if checkpoint.is_file() else {}
+    progress = base/'partial-files.jsonl'
+    with progress.open('a+b') as journal:
+        journal.seek(0)
+        for line in journal:
+            if not line.endswith(b'\n'):
+                journal.truncate(journal.seek(0,os.SEEK_END)-len(line))
+                break
+            name, stamp = json.loads(line)
+            witnesses[name] = stamp
+        staging = project/'deliveries/artifacts'/('.freeze-'+sha)
+        prepared = freeze(project,pointer,binding,episodes,staging=staging,witnesses=witnesses,journal=journal)
+    _receiver_save(checkpoint,witnesses)
+    progress.unlink(missing_ok=True)
+    return prepared
+
+
+def prepare_receiver(project, pointer, binding, episodes, consumer_digest, evaluator_source, *,
+                     job_id, window_tools=None, window_digest=None, compact=True, detach=False, seconds=600, cancel=False, frozen_ref=None):
+    """Attach by package digest. A kernel-owned lease spans copying and format verification."""
+    import fcntl
+    import signal
+    sha = pointer.get('sha256','')
+    if (not re.fullmatch('[a-f0-9]{64}',sha) or not re.fullmatch('[a-zA-Z0-9_-]{1,128}',job_id)
+            or binding.get('projectId') != project.name):
+        raise ValueError('invalid delivery preparation identity')
+    base = project.parent.parent/'delivery-preparations'/project.name/sha
+    base.mkdir(mode=0o700,parents=True,exist_ok=True)
+    cancellation = base/(job_id+'-cancel.json')
+    if cancel:
+        _receiver_save(cancellation,dict(jobId=job_id,sha256=sha))
+        return {'cancelRequested':True}
+    if cancellation.exists(): raise ValueError('delivery preparation cancelled')
+    name = relative(pointer['manifestRef'])
+    if name.parts[:3] != ('projects',project.name,'delivery') or name.name != 'manifest.json':
+        raise ValueError('invalid delivery manifest path')
+    # Short polls need no producer bytes. Both sources are bound before returning success.
+    with (base/'receiver.lock').open('a+b') as lock:
+        try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            try: owner = json.loads((base/'active.json').read_bytes())
+            except FileNotFoundError: owner = {}
+            return {'receiverPending':True,'sha256':sha,'receiver':owner}
+        if frozen_ref is not None:
+            _receiver_save(base/'active.json',dict(jobId=job_id,pid=os.getpid(),sha256=sha,phase='terminal'))
+            try:
+                return consume(project,pointer,binding,episodes,consumer_digest,evaluator_source,
+                               frozen_ref=frozen_ref,window_tools=window_tools,window_digest=window_digest,compact=compact)
+            finally:
+                (base/'active.json').unlink(missing_ok=True)
+        implementation = [consumer_digest,hashlib.sha256(evaluator_source.encode()).hexdigest(),window_digest,
+                          sys.executable,sys.version,_reader_environment()]
+        reader_digest = hashlib.sha256(json.dumps(implementation,sort_keys=True).encode()).hexdigest()
+        identity = [reader_digest,binding,episodes,compact]
+        key = hashlib.sha256(json.dumps(identity,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        completed = base/(key+'.json')
+        state = base/(job_id+'-'+key+'.json')
+        frozen = project/'deliveries/artifacts'/sha
+        last = json.loads(state.read_bytes()) if state.is_file() else {}
+        if last.get('state') == 'failed': raise ValueError(last['error'])
+        if last.get('state') == 'completed' and completed.is_file() and (frozen/('read-'+reader_digest+'.json')).is_file():
+            cached = json.loads(completed.read_bytes())
+            with open_plain(project,Path(*name.parts[2:]).as_posix()) as stream:
+                if hashlib.sha256(stream.read()).hexdigest()!=sha: raise ValueError('producer manifest changed')
+            with open_plain(frozen,'read-'+reader_digest+'.json') as stream:
+                if hashlib.sha256(stream.read()).hexdigest() != cached['reportSha256']:
+                    raise ValueError('prepared format report changed')
+            return {**cached['result'],**pointer}
+        child = False
+        if detach:
+            pid = os.fork()
+            if pid: return {'receiverPending':True,'sha256':sha}
+            child = True
+        try:
+            if child:
+                os.setsid()
+                with open(os.devnull,'rb') as no_input, (base/(job_id+'.log')).open('ab') as log:
+                    os.dup2(no_input.fileno(),0); os.dup2(log.fileno(),1); os.dup2(log.fileno(),2)
+                import time
+                deadline = time.monotonic()+seconds
+                def check_budget(*unused):
+                    if cancellation.exists(): raise InterruptedError('delivery preparation cancelled')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('delivery preparation exceeded its requested execution budget')
+                signal.signal(signal.SIGALRM,check_budget)
+                signal.setitimer(signal.ITIMER_REAL,1,1)
+            owner = dict(jobId=job_id,pid=os.getpid(),sha256=sha,phase='freezing')
+            _receiver_save(base/'active.json',owner)
+            _receiver_save(state,dict(state='running',**owner))
+            prepared = _resume_freeze(base,project,pointer,binding,episodes)
+            owner['phase'] = 'reading_formats'
+            _receiver_save(base/'active.json',owner)
+            cached = json.loads(completed.read_bytes()) if completed.is_file() else None
+            if cached and cached['reusable'] and (frozen/('read-'+reader_digest+'.json')).is_file():
+                with open_plain(frozen,'read-'+reader_digest+'.json') as stream:
+                    if hashlib.sha256(stream.read()).hexdigest()!=cached['reportSha256']:
+                        raise ValueError('prepared format report changed')
+                result = {**cached['result'],**pointer}
+            else:
+                result = consume(project,pointer,binding,episodes,reader_digest,evaluator_source,prepared=prepared,
+                                 window_tools=window_tools,window_digest=window_digest,compact=compact)
+                with open_plain(frozen,'read-'+reader_digest+'.json') as stream:
+                    raw = stream.read()
+                # These formats also check original episode media. Recheck on a different request.
+                checks = json.loads(raw)['checks']
+                groups = checks.get('robot',[])
+                reusable = not binding.get('videoOnly') and not any(g.get('sourceFrameVerification') for g in groups)
+                _receiver_save(completed,dict(result=result,reportSha256=hashlib.sha256(raw).hexdigest(),reusable=reusable))
+            _receiver_save(state,dict(state='completed',jobId=job_id,sha256=sha))
+            if not child: return result
+        except BaseException as exc:
+            if child: signal.setitimer(signal.ITIMER_REAL,0)
+            _receiver_save(state,dict(state='failed',jobId=job_id,sha256=sha,error=str(exc)))
+            if not child: raise
+        finally:
+            if child: signal.setitimer(signal.ITIMER_REAL,0)
+            try: (base/'active.json').unlink(missing_ok=True)
+            finally:
+                if child: os._exit(0)

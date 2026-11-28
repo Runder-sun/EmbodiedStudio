@@ -184,6 +184,18 @@ test('runtime packet locks dependency manifest and one host assigned device incl
   assert.equal(shared.payload.gpuPeakMiB, 7000);
   assert.equal(shared.payload.task.gpuPeakMiB, 7000);
   assert.equal((await context.packet({ operation:'health', gpuPeakMiB:1 })).payload.gpuPeakMiB, undefined);
+  config.remoteGpu = sharedDevice;
+  const other = { index:2, uuid:'GPU-20000000-0000-0000-0000-000000000000' };
+  config.gpuDevices = [sharedDevice, other, device];
+  const inbound = { operation:'submit', deviceCandidates:[device], task:{operation:'rollout',deviceCandidates:[device]} };
+  const automatic = (await context.packet(inbound)).payload;
+  assert.deepEqual(JSON.parse(JSON.stringify(automatic.deviceCandidates)), [sharedDevice, other]);
+  assert.deepEqual(automatic.task.deviceCandidates, automatic.deviceCandidates);
+  const pinned = (await context.packet(inbound, other, 7000)).payload;
+  assert.equal(pinned.deviceCandidates, undefined);
+  assert.equal(pinned.task.deviceCandidates, undefined);
+  assert.deepEqual(pinned.device, other);
+  delete config.gpuDevices;
   config.remoteGpu = null;
   await assert.rejects(context.packet({ operation:'submit' }), /显卡/);
 });

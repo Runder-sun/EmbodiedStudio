@@ -65,6 +65,21 @@ def sampled_cycle(control_rate, start=0):
 
 
 class NativeRecordsTests(unittest.TestCase):
+    def test_commit_waits_for_durable_arrays_before_exposing_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            recorder,scorer=begin(directory)
+            before=observation(0,truth=True)
+            after=observation(.02,truth=True)
+            after['streams']['nodes']+=1
+            with patch.object(records, '_sync_array', side_effect=OSError('array sync failed')):
+                with self.assertRaisesRegex(OSError,'array sync failed'):
+                    recorder.commit(observation(0),COMMAND,COMMAND,observation(.02),10,
+                        truth_before=before,truth_after=after)
+            self.assertEqual(len(scorer.calls),1)
+            self.assertEqual(recorder.cycles,0)
+            self.assertEqual((Path(directory)/'transitions.jsonl').stat().st_size,0)
+            recorder.close('interrupted')
+
     def test_large_public_arrays_reuse_committed_content_without_reducing_commit_durability(self):
         io=deepcopy(IO);io['streams']['nodes']['visibleToPolicy']=True
         def state(t):return observation(t,truth=True)
@@ -74,7 +89,7 @@ class NativeRecordsTests(unittest.TestCase):
             with patch.object(np,'save',wraps=np.save) as saved,patch.object(records.os,'fsync',wraps=records.os.fsync) as synced:
                 recorder.commit(state(0),COMMAND,COMMAND,state(.02),10,truth_before=state(0),truth_after=state(.02))
             self.assertEqual(saved.call_count,0)
-            self.assertEqual(synced.call_count,2)  # Reset content is immutable; both transaction barriers remain.
+            self.assertEqual(synced.call_count,3)  # The two files and the published directory entry are durable.
             recorder.close('completed')
             rows,_,_=records.read_transitions(directory)
             references=[rows[0][key]['streams']['nodes'] for key in ('observation','nextObservation','truthBefore','truthAfter')]
@@ -305,6 +320,24 @@ class NativeRecordsTests(unittest.TestCase):
 
 
 
+
+
+
+class CollectionCloseTests(unittest.TestCase):
+    def test_summary_only_advances_after_index_publication_and_keeps_uncommitted_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rec, _ = begin(directory)
+            def commit(t):
+                rec.commit(observation(t),COMMAND,COMMAND,observation(t+.02),10,[{'at':t}],
+                           truth_before=observation(t,truth=True),truth_after=observation(t+.02,truth=True))
+            commit(0)
+            with patch.object(records,'atomic_json',side_effect=OSError('index failed')), self.assertRaises(OSError):
+                commit(.02)
+            rec.close('controller_error')
+            with patch.object(records,'read_transitions',side_effect=AssertionError('reparsed raw records')):
+                index, tail, summary = rec.close_summary()
+            self.assertEqual((index['committedCycles'],index['physicalSteps'],tail),(1,10,True))
+            self.assertEqual(summary.events,[{'at':0}])
 
 
 if __name__=='__main__':unittest.main()

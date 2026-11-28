@@ -1,9 +1,13 @@
-import { mkdir, readFile, writeFile, rename, open, readdir } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
+import { mkdir, readFile, writeFile, rename, open, readdir, copyFile, stat, lstat } from 'node:fs/promises';
+import { constants, createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { ROOT, validId } from './config.mjs';
+
+const copyOnMac = promisify(execFile);
 
 export const contentHash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 
@@ -31,6 +35,8 @@ export function environmentRefs(value) {
 export class Store {
   projects = [];
   records = new Map();
+  sourceCache = new Map();
+  snapshotQueues = new Map();
   saveQueue = Promise.resolve();
 
   constructor({ root = ROOT } = {}) {
@@ -235,8 +241,20 @@ export class Store {
     return sources;
   }
 
-  async sourceSnapshot(id, cause = null) {
+  async sourceSnapshot(id, cause = null, options = {}) {
+    const previous = this.snapshotQueues.get(id) || Promise.resolve();
+    const pending = previous.catch(() => {}).then(() => this._sourceSnapshot(id,cause,options));
+    this.snapshotQueues.set(id,pending);
+    try { return await pending; }
+    finally { if (this.snapshotQueues.get(id) === pending) this.snapshotQueues.delete(id); }
+  }
+
+  async _sourceSnapshot(id, cause, { incremental = false }) {
     const project = this.get(id), directory = this.directory(id), sourceFiles = {};
+    const previous = this.sourceCache.get(id), entries = new Map();
+    const stamp = info => [info.dev,info.ino,info.size,info.mtimeNs,info.ctimeNs].join(':');
+    let unchanged = Boolean(incremental && previous);
+    const previousNames = previous?.entries.keys();
     const collect = async relative => {
       for (const entry of (await readdir(path.join(directory, relative), { withFileTypes: true })).sort((a,b) => a.name.localeCompare(b.name))) {
         const name = path.posix.join(relative, entry.name);
@@ -244,14 +262,49 @@ export class Store {
         if (!relative && entry.name === 'delivery' && project.generation?.deliveryContract === 'producer-exports-v1') continue;
         if (entry.isSymbolicLink()) throw new Error('工程源文件不能通过软链接引用未锁定内容');
         if (entry.isDirectory()) await collect(name);
-        else if (entry.isFile() && (name.endsWith('.py') || name.endsWith('.robot.json'))) sourceFiles[name] = await readFile(path.join(directory, name), 'utf8');
+        else if (entry.isFile() && (name.endsWith('.py') || name.endsWith('.robot.json'))) {
+          const sourcePath = path.join(directory,name), cached = previous?.entries.get(name);
+          if (previousNames?.next().value !== name) unchanged = false;
+          if (incremental && cached) {
+            const info = await lstat(sourcePath,{bigint:true});
+            if (!info.isFile()) throw new Error('工程源文件必须为普通文件');
+            if (stamp(info) === cached.identity) {
+              sourceFiles[name] = cached.source;
+              entries.set(name,cached);
+              continue;
+            }
+          }
+          unchanged = false;
+          const file = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            const info = await file.stat({bigint:true});
+            if (!info.isFile()) throw new Error('工程源文件必须为普通文件');
+            const identity = stamp(info);
+            sourceFiles[name] = await file.readFile('utf8');
+            if (stamp(await file.stat({bigint:true})) !== identity) throw new Error('读取时工程源已变化，请重新检查');
+            entries.set(name,{identity,source:sourceFiles[name]});
+          } finally { await file.close(); }
+        }
       }
     };
     await collect('');
-    const sourceHash = contentHash(sourceFiles), snapshotRef = `.trace/sources/${sourceHash}.json`;
+    const sourceHash = unchanged && entries.size === previous.entries.size ? previous.sourceHash : contentHash(sourceFiles), snapshotRef = `.trace/sources/${sourceHash}.json`;
     await mkdir(path.join(directory, '.trace', 'sources'), { recursive: true });
     const snapshot = { sourceHash, sourceFiles, sources: Object.fromEntries(['scene','tasks','expert','rubrics'].map(key => [key, sourceFiles[key+'.py'] ?? ''])), snapshotRef };
-    await writeFile(path.join(directory, snapshotRef), JSON.stringify({ sourceHash, sourceFiles }));
+    const archive = path.join(directory, snapshotRef);
+    let identity;
+    try {
+      const info = await lstat(archive,{bigint:true});
+      if (!info.isFile()) throw new Error('源码快照必须为普通文件');
+      identity = stamp(info);
+    }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!incremental || !identity || previous?.sourceHash !== sourceHash || previous.archiveIdentity !== identity) {
+      const bytes = JSON.stringify({ sourceHash, sourceFiles });
+      if (!identity || await readFile(archive, 'utf8') !== bytes) await writeFile(archive, bytes);
+      identity = stamp(await stat(archive, {bigint:true}));
+    }
+    this.sourceCache.set(id, {entries,sourceHash,archiveIdentity:identity});
     if (project.sourceHash !== sourceHash) {
       await this.record(id, { type: 'source_snapshot', sourceHash, snapshotRef,
         previousSourceHash: project.sourceHash ?? null, cause, files: Object.keys(sourceFiles) });
@@ -373,15 +426,81 @@ export class Store {
     catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   }
 
-  save() {
+  async _writeState(ids) {
+    const tmp = this.stateFile + '.tmp';
+    // Keep one ordinary, atomically replaced JSON array for existing readers. Whitespace
+    // after each project gives it room to grow without moving the following projects.
+    const layout = this.stateLayout;
+    const identity = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    const prior = ids && layout ? await stat(this.stateFile, { bigint: true }).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    }) : null;
+    if (prior && layout.length === this.projects.length
+      && layout.every((slot, i) => slot.project === this.projects[i] && slot.id === slot.project.id)
+      && identity(prior) === this.stateIdentity) {
+      const patches = [];
+      for (const slot of layout) if (ids.has(slot.id)) {
+        const bytes = Buffer.from(JSON.stringify(slot.project));
+        if (bytes.length > slot.capacity) break;
+        const block = Buffer.alloc(Math.max(slot.length, bytes.length), 0x20);
+        bytes.copy(block);
+        patches.push({ slot, block, length: bytes.length });
+      }
+      if (patches.length === ids.size) {
+        if (process.platform === 'darwin') {
+          await copyOnMac('/bin/cp', ['-c', this.stateFile, tmp]).catch(() => copyFile(this.stateFile, tmp));
+        } else await copyFile(this.stateFile, tmp, constants.COPYFILE_FICLONE);
+        const file = await open(tmp, 'r+');
+        try {
+          for (const { slot, block } of patches) {
+            let done = 0;
+            while (done < block.length) {
+              const { bytesWritten } = await file.write(block, done, block.length - done, slot.offset + done);
+              if (!bytesWritten) throw new Error('工程状态写入未完成');
+              done += bytesWritten;
+            }
+          }
+        } finally { await file.close(); }
+        await rename(tmp, this.stateFile);
+        for (const { slot, length } of patches) slot.length = length;
+        this.stateIdentity = identity(await stat(this.stateFile, { bigint: true }));
+        return;
+      }
+    }
+    let offset = 1;
+    const slots = [], parts = ['['];
+    for (const project of this.projects) {
+      const json = JSON.stringify(project), length = Buffer.byteLength(json);
+      const capacity = Math.ceil((length + Math.min(length, 65536)) / 4096) * 4096;
+      if (slots.length) { parts.push(','); offset++; }
+      slots.push({ project, id: project.id, offset, length, capacity });
+      parts.push(json, ' '.repeat(capacity - length));
+      offset += capacity;
+    }
+    parts.push(']');
+    await writeFile(tmp, parts.join(''));
+    await rename(tmp, this.stateFile);
+    this.stateLayout = slots;
+    this.stateIdentity = identity(await stat(this.stateFile, { bigint: true }));
+  }
+
+  save(projectId) {
+    this.dirtyProjects ??= new Set();
+    if (projectId) this.dirtyProjects.add(projectId);
+    else this.saveAll = true;
     if (this.pendingSave) return this.pendingSave;
     const pending = this.saveQueue.catch(() => {}).then(async () => {
       try {
         await mkdir(this.stateDir, { recursive: true });
-        this.pendingSave = null; // Later callers need a write after this serialization boundary.
-        const data = JSON.stringify(this.projects, null, 2);
-        await writeFile(this.stateFile + '.tmp', data);
-        await rename(this.stateFile + '.tmp', this.stateFile);
+        this.pendingSave = null;
+        const ids = this.saveAll ? null : this.dirtyProjects;
+        this.dirtyProjects = new Set();
+        this.saveAll = false;
+        await this._writeState(ids);
+      } catch (error) {
+        this.stateLayout = null;
+        throw error;
       } finally { if (this.pendingSave === pending) this.pendingSave = null; }
     });
     this.saveQueue = this.pendingSave = pending;

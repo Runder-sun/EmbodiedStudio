@@ -343,6 +343,7 @@ def _index_schema(connection):
         if name not in columns:
             connection.execute('ALTER TABLE assets ADD COLUMN ' + name + ' ' + definition)
     connection.execute('CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(id UNINDEXED, text)')
+    connection.execute('CREATE TABLE IF NOT EXISTS prepared_publications (path TEXT PRIMARY KEY, digest TEXT NOT NULL)')
 
 
 def _index(legacy, root, versions=None):
@@ -378,7 +379,7 @@ def _index(legacy, root, versions=None):
             for row in _source_rows(legacy, root):
                 _insert(connection, row)
             connection.execute("INSERT OR REPLACE INTO metadata VALUES ('sources', ?)", (fingerprint or 'memory',))
-            connection.execute("DELETE FROM metadata WHERE key IN ('prepared', 'prepared_ids')")
+            connection.execute("DELETE FROM metadata WHERE key IN ('prepared', 'prepared_ids', 'preparedTree')")
     if root:
         _sync_prepared(connection, root, versions)
     return connection
@@ -456,16 +457,59 @@ def _register_row(connection, report, versions):
                            (json.dumps([*identifiers, identifier]),))
 
 
+def _prepared_tree(prepared):
+    # New top-level packages change the directory identity. Registered nested versions
+    # update SQLite directly; a lost/rebuilt index always walks the complete tree.
+    try:
+        info = prepared.stat()
+    except FileNotFoundError:
+        return 'absent'
+    return str((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+
+
 def _sync_prepared(connection, root, versions):
     prepared = root / 'assets/prepared'
-    paths = sorted([*prepared.glob('*/report.json'),
-                    *(path for path in prepared.glob('*/*/report.json')
-                      if re.fullmatch('[a-f0-9]{64}', path.parent.name)
-                      and re.fullmatch('[a-f0-9]{64}', path.parent.parent.name))],
-                   key=lambda path: path.stat().st_mtime_ns)
-    signature = _json_hash([(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in paths])
+    prior_branches = connection.execute("SELECT value FROM metadata WHERE key='preparedNamespaces'").fetchone()
+    namespaces = json.loads(prior_branches[0]) if prior_branches else {}
+    tree = _json_hash([_prepared_tree(prepared), *[_prepared_tree(prepared/name) for name in sorted(namespaces)]])
+    # A writer may have stopped between publishing its immutable report and registering it.
+    with connection:
+        for name, expected in connection.execute('SELECT path, digest FROM prepared_publications').fetchall():
+            path = Path(name)
+            if path.is_relative_to(prepared) and path.name == 'report.json':
+                report = _read_report(path)
+                if report and _json_hash(report) == expected:
+                    _register_row(connection, {**report,'reportPath':name}, versions)
+                    connection.execute('DELETE FROM prepared_publications WHERE path=? AND digest=?', (name,expected))
+    prior_tree = connection.execute("SELECT value FROM metadata WHERE key='preparedTree'").fetchone()
+    if prior_tree and prior_tree[0] == tree:
+        return
+    # Rebuild discovery from a stable starting stamp if an unmanaged namespace changed.
+    root_stamp = _prepared_tree(prepared)
+    top = sorted(p.name for p in prepared.iterdir()) if prepared.is_dir() else []
+    namespaces = {}
+    paths = []
+    for name in top:
+        package = prepared/name
+        direct = package/'report.json'
+        if direct.is_file():
+            paths.append(direct)
+        if re.fullmatch('[a-f0-9]{64}',name) and package.is_dir():
+            stamp = _prepared_tree(package)
+            nested = sorted(p.name for p in package.iterdir() if re.fullmatch('[a-f0-9]{64}',p.name) and p.is_dir())
+            paths.extend(package/child/'report.json' for child in nested if (package/child/'report.json').is_file())
+            if nested or not direct.is_file():
+                namespaces[name] = {'stamp':stamp,'children':nested}
+    tree = _json_hash([root_stamp, *[n['stamp'] for n in namespaces.values()]])
+    stats = [(p,p.stat()) for p in paths]
+    stats.sort(key=lambda item:item[1].st_mtime_ns)
+    paths = [p for p,_ in stats]
+    signature = _json_hash([(str(p),info.st_size,info.st_mtime_ns) for p,info in stats])
     previous = connection.execute("SELECT value FROM metadata WHERE key='prepared'").fetchone()
     if previous and previous[0] == signature:
+        with connection:
+            connection.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)',
+                [('preparedTree',tree), ('preparedDirs',json.dumps(top)), ('preparedNamespaces',json.dumps(namespaces))])
         return
     with connection:
         previous_ids = connection.execute("SELECT value FROM metadata WHERE key='prepared_ids'").fetchone()
@@ -485,7 +529,21 @@ def _sync_prepared(connection, root, versions):
             report = _read_report(path)
             if report:
                 _register_row(connection, {**report, 'reportPath': str(path)}, versions)
+        connection.execute("INSERT OR REPLACE INTO metadata VALUES ('preparedNamespaces', ?)", (json.dumps(namespaces),))
+        connection.execute("INSERT OR REPLACE INTO metadata VALUES ('preparedDirs', ?)", (json.dumps(top),))
         connection.execute("INSERT OR REPLACE INTO metadata VALUES ('prepared', ?)", (signature,))
+        connection.execute("INSERT OR REPLACE INTO metadata VALUES ('preparedTree', ?)", (tree,))
+
+
+def _publish_prepared(root, directory, report):
+    library = root/'library'
+    library.mkdir(parents=True, exist_ok=True)
+    name = directory/'report.json'
+    with sqlite3.connect(library/'assets-v3.sqlite', timeout=60) as db:
+        _index_schema(db)
+        db.execute('INSERT OR REPLACE INTO prepared_publications VALUES (?,?)', (str(name),_json_hash(report)))
+    atomic_json(name, report)
+    _register(root, report)
 
 
 def _register(root, report):
@@ -495,6 +553,34 @@ def _register(root, report):
         with sqlite3.connect(path, timeout=60) as connection:
             _index_schema(connection)
             _register_row(connection, report, _versions())
+            if not isinstance(report.get('reportPath'), str):
+                return
+            connection.execute('DELETE FROM prepared_publications WHERE path=? AND digest=?', (report['reportPath'],_json_hash(report)))
+            prepared = root/'assets/prepared'
+            row = connection.execute("SELECT value FROM metadata WHERE key='preparedDirs'").fetchone()
+            if row and Path(report['reportPath']).is_relative_to(prepared):
+                tree = _prepared_tree(prepared)
+                top = sorted(p.name for p in prepared.iterdir())
+                known = set(json.loads(row[0]))
+                package = Path(report['reportPath']).relative_to(prepared).parts
+                if len(package) not in (2,3) or set(top) != known | {package[0]}:
+                    return  # An unrelated namespace changed. Rediscover on the next search.
+                saved = connection.execute("SELECT value FROM metadata WHERE key='preparedNamespaces'").fetchone()
+                if not saved:
+                    return
+                namespaces = json.loads(saved[0])
+                if len(package) == 3:
+                    branch = prepared/package[0]
+                    stamp = _prepared_tree(branch)
+                    children = sorted(p.name for p in branch.iterdir() if re.fullmatch('[a-f0-9]{64}', p.name) and p.is_dir())
+                    old = namespaces.get(package[0], {}).get('children', [])
+                    if set(children) != set(old) | {package[1]}:
+                        return
+                    namespaces[package[0]] = {'stamp':stamp, 'children':children}
+                # Preserve prior stamps for all other branches, so concurrent changes stay visible.
+                signature = _json_hash([tree, *[namespaces[n]['stamp'] for n in sorted(namespaces)]])
+                connection.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)', [
+                    ('preparedDirs',json.dumps(top)), ('preparedNamespaces',json.dumps(namespaces)), ('preparedTree',signature)])
 
 
 def _glb_document(content):
@@ -1265,8 +1351,7 @@ def _publish_model(root, item, paths, cache_input, *, scene=None, source=None, s
                   'dependencyFiles': files, 'frozenDigests': {name: _hash((directory / name).read_bytes()) for name in files},
                   'preparedFiles': ['report.json', *files],
                   'checks': ['scene_graph_loaded', 'measured_bounds', 'dependencies_frozen', 'materials_preserved']}
-        atomic_json(directory / 'report.json', report)
-        _register(root, report)
+        _publish_prepared(root, directory, report)
         return report
 
 
@@ -1333,8 +1418,7 @@ def _material_prepare(root, item):
                   'dependencyFiles': files, 'frozenDigests': {name: _hash((directory / name).read_bytes()) for name in files},
                   'preparedFiles': ['report.json', *files],
                   **{label + 'Texture': filename for label, filename in prepared_maps.items()}}
-        atomic_json(directory / 'report.json', report)
-        _register(root, report)
+        _publish_prepared(root, directory, report)
         return report
 
 
@@ -1564,8 +1648,7 @@ def prepare_native(root, entry_file, dependency_files=(), *, allowed_root=None, 
                   'dependencyFiles': files, 'frozenDigests': {filename: _file_hash(directory / filename) for filename in files},
                   'preparedFiles': ['report.json', *files],
                   'checks': ['declared_files_frozen', 'file_digests_verified']}
-        atomic_json(directory / 'report.json', report)
-        _register(root, report)
+        _publish_prepared(root, directory, report)
         return report
 
 

@@ -47,6 +47,7 @@ class CaptureBoundaryTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
         env = object.__new__(sim.Environment); env.directory = Path(temp.name)
         env.world = World(native=True); env.sensor_directory = env.directory/'policy-sensors'
+        env._published_frames = {}
         declarations = [{'cameraId':name, 'frame':'world' if name == 'front' else {'nativePath':'/World/fixture_robot/tool'},
             'at':[0,0,1] if name == 'front' else [0,0,.1], 'orientation':[1,0,0,0],
             'resolution':[32,32], 'rateHz':25, 'modalities':['rgb'], 'video':False,
@@ -113,6 +114,24 @@ class CaptureBoundaryTests(unittest.TestCase):
         value['cameraFrames']=deepcopy(env.latest_camera_frames if truth else {
             k:v for k,v in env.latest_camera_frames.items() if k=='front'})
         return value
+
+    def test_four_independent_camera_sets_render_once_at_their_shared_tick(self):
+        lanes = [self.fixture() for _ in range(4)]
+        stage = lanes[0].stage
+        for index, lane in enumerate(lanes):
+            lane.stage = stage
+            for name, resource in lane.camera_resources.items():
+                resource['product'] += str(index)
+                lane.camera_specs[name]['primPath'] += str(index)
+        sim.capture_frames(lanes)
+        self.assertEqual(lanes[-1].capture_step.call_count, 1)
+        for lane in lanes:
+            self.assertEqual([frame['physicsStep'] for frame in lane.frames], [0, 0])
+            self.assertTrue(all((lane.directory/frame['path']).is_file() for frame in lane.frames))
+        lanes[-1].advance(20)
+        with self.assertRaisesRegex(ValueError, 'clock'):
+            sim.capture_frames(lanes)
+        self.assertEqual(lanes[-1].capture_step.call_count, 1)
 
     def test_multiple_views_keep_physics_unchanged_and_track_current_wrist_mount(self):
         env = self.fixture();before = env.export_state();env.capture_frame()

@@ -5,6 +5,26 @@ from runtime.jobs import submit, inspect, execute
 
 
 class JobsTests(unittest.TestCase):
+    def test_recorded_frames_and_plain_native_files_start_without_gpu_admission(self):
+        from unittest.mock import patch
+        from runtime import gpu_reservation, jobs
+        device = {'index': 3, 'uuid': 'GPU-30000000-0000-0000-0000-000000000000'}
+        requests = [{'operation': 'observe', 'episode': 'fixture'},
+                    {'operation': 'prepare', 'resourceFile': '/fixture/robot.usda'}]
+        for request in requests:
+            with self.subTest(operation=request['operation']), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                payload = {'root': str(root), 'device': device, 'gpuPeakMiB': 16000, **request}
+                with patch.object(gpu_reservation, 'reserve_gpu', side_effect=AssertionError('CPU job used GPU reservation')), \
+                     patch.object(jobs, 'worker_gpu_lock', side_effect=AssertionError('CPU job used GPU lock')), \
+                     patch.object(jobs, 'stop_previous_gpu_workers', side_effect=AssertionError('CPU job entered GPU cleanup')), \
+                     patch.object(jobs, 'assign_device', side_effect=AssertionError('CPU job selected a GPU')), \
+                     patch.object(jobs.subprocess, 'Popen', side_effect=OSError('stop at launch')) as launch:
+                    with self.assertRaisesRegex(OSError, 'stop at launch'):
+                        jobs.supervise(payload, lambda *_: [], root/'job')
+                self.assertEqual(launch.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '')
+                self.assertFalse(any('/rtx/shaderDb/' in value for value in launch.call_args.args[0]))
+
     def test_owner_identity_is_flushed_only_for_new_or_changed_process_tokens(self):
         import json
         from unittest.mock import patch
@@ -441,6 +461,24 @@ else: time.sleep(30)
         stack.enter_context(patch.object(jobs,'inspect',side_effect=lambda root,id,*args,**kwargs:{'jobId':id,'state':'running'}))
         stack.enter_context(patch('runtime.simulation._cpu_environment',return_value={}))
         return launch
+
+    def test_historical_check_starts_its_durable_cpu_supervisor_in_the_verified_snapshot(self):
+        import json
+        from unittest.mock import patch
+        from runtime import jobs,consumption
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory).resolve()
+            launch=self.submit_fixture()
+            original={'runtimeSnapshotRef':'runtime/'+'a'*64,'runtimeExecution':{'python':'/verified/python'}}
+            request={'jobId':'job_check','requestId':'check_a','projectId':'p','generationId':'g',
+                     'task':{'operation':'check','revision':'old','episodeIds':['ep']}}
+            with patch.object(consumption,'frozen_worker',return_value=original), patch.object(
+                    jobs.subprocess,'check_output',return_value=b'{"PYTHONPATH":"/verified"}'):
+                jobs.submit(root/'current',root,request)
+            path=root/original['runtimeSnapshotRef']/'runtime'
+            self.assertEqual(launch.call_args.args[0][:3],['/verified/python',str(path/'worker.py'),'--execute-job'])
+            self.assertEqual(launch.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'],'')
+            self.assertEqual(json.loads((root/'jobs/job_check/request.json').read_bytes())['runtimeSnapshot'],str(path))
 
     def test_request_identity_is_scoped_by_project_and_generation_without_changing_same_scope_retries(self):
         launch=self.submit_fixture()

@@ -882,6 +882,29 @@ class GenerationConsumerTests(unittest.TestCase):
             with self.subTest(frozen=report['traceRef']):
                 self.assertEqual(self.restored(report)[0]['returned'], {'jobId': 'job-a'})
 
+    def test_reference_report_restores_tools_and_edits_from_one_verified_session(self):
+        import copy
+        from unittest.mock import patch
+        from examples import read_generation as reader
+        before = self.snapshot('original')
+        self.snapshot('changed', before['sourceHash'])
+        self.complete_tool(jobId='completed', nested={'value':123})
+        full = self.frozen_report()
+        expected = list(reader.iter_samples(self.project,full))
+        compact = reader.consume(self.project,'g_test',trace_ref=full['traceRef'],compact=True)
+        self.assertEqual(compact['version'],3)
+        self.assertTrue(all(not {'returned','beforeSources','afterSources'}.intersection(row) for row in compact['samples']))
+        with patch.object(reader,'trace_rows',wraps=reader.trace_rows) as scan:
+            read = reader.open_sample_reader(self.project,compact)
+            samples = [read(row) for row in compact['samples']]
+            self.assertEqual(samples,expected)
+            samples[-1]['returned']['nested']['value'] = 'modified by caller'
+            self.assertEqual(read(compact['samples'][-1]),expected[-1])
+            self.assertEqual(scan.call_count,1)
+        forged=copy.deepcopy(compact)
+        forged['samples'][-1]['returned']={'forged':True}
+        with self.assertRaises(ValueError):reader.open_sample_reader(self.project,forged)
+
     def test_missing_visible_input_in_frozen_edit_fails_before_any_restoration(self):
         self.event('codex', method='transport/sent', params={'message': {'method': 'turn/start', 'params': {
             'input': [{'type': 'text', 'text': 'change source'}]}}})

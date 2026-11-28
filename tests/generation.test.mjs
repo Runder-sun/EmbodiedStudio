@@ -30,6 +30,7 @@ async function fixture(t, { timeBudgetMs, ...options } = {}) {
 // Isolated host fixtures exercise raw recording acceptance, not generated products.
 function recordedVideo(project, overrides = {}) {
   return { id: 'recorded-rollout', kind: 'rollout', generationId: project.generation.id, status: 'completed',
+    requirementVersion: project.generation.requirementVersion, requestHash: project.generation.requestHash,
     revision: 'recorded-revision', payload: { task: { purpose: 'demonstration' } },
     result: { projectId: project.id, revision: 'recorded-revision', episodes: [{ projectId: project.id,
       revision: 'recorded-revision', taskId: 'recorded-task', episode: 'recorded-episode',
@@ -80,6 +81,30 @@ test('explicit raw video collection accepts one same-generation historical robot
   assert.equal(calls.length, 0);
 });
 
+test('a video completing after a requirement edit cannot close the revised task', async t => {
+  const { project, host, store, codex } = await fixture(t);
+  recordOnlyVideos(project);
+  const previous = recordedVideo(project);
+  previous.status = 'running';
+  project.jobs.push(previous);
+  await store.addRequirement(project.id, 'Complete the original task by releasing the apple in the bowl.');
+  previous.status = 'completed';
+  codex.readThread = async () => ({ status: { type: 'active' }, turns: [{ id: 'initial-turn', status: 'inProgress' }] });
+
+  await host.jobCompleted(project, previous);
+  assert.notEqual(project.generation.status, 'complete');
+  assert.equal(project.delivery, undefined);
+
+  const current = recordedVideo(project, { episode: 'current-episode',
+    artifacts: { video: `projects/${project.id}/episodes/current-episode/videos/front.mp4` } });
+  current.id = 'current-rollout';
+  project.jobs.push(current);
+  await host.jobCompleted(project, current);
+  assert.equal(project.generation.status, 'complete');
+  assert.equal(project.delivery.videos[0].jobId, current.id);
+  assert.equal(previous.result.episodes[0].episode, 'recorded-episode');
+});
+
 test('raw collection excludes probes, incomplete execution, missing videos and foreign recorded identities', async t => {
   const cases = [
     ['probe purpose', {}, job => { job.payload.task.purpose = 'probe'; }],
@@ -93,6 +118,8 @@ test('raw collection excludes probes, incomplete execution, missing videos and f
     ['foreign project', { projectId: 'another-project' }],
     ['wrong task', { taskId: 'another-task' }],
     ['wrong generation', {}, job => { job.generationId = 'another-generation'; }],
+    ['wrong requirement hash', {}, job => { job.requestHash = 'another-request'; }],
+    ['missing requirement binding', {}, job => { delete job.requirementVersion; delete job.requestHash; }],
     ['unfinished job', {}, job => { job.status = 'running'; }],
     ['non-rollout job', {}, job => { job.kind = 'check'; }],
     ['local cache only', {}, job => { job.result.episodes = []; }],
@@ -1419,4 +1446,36 @@ test('automatic unloaded-root recovery preserves incomplete sources and asynchro
     if (options.change === 'hash') assert.equal(project.generation.requestHash, 'replacement-hash');
     if (options.change === 'version') assert.equal(project.generation.requirementVersion, 2);
   });
+});
+
+test('recovering a stable system wait does not rewrite or publish it', async t => {
+  let publishes = 0;
+  const {project, host, store} = await fixture(t, {publish: () => publishes++});
+  project.activeTurnId = null;
+  project.generation.status = 'waiting_system';
+  project.generation.waitingSystem = {requestId:'fixture'};
+  const saves = [];
+  store.save = async id => saves.push(id);
+  await host.recover(project);
+  assert.deepEqual(saves, []);
+  assert.equal(publishes, 0);
+  project.generation.pendingContinuation = {id:'not-dispatched'};
+  await host.recover(project);
+  assert.deepEqual(saves, [project.id]);
+  assert.equal(publishes, 1);
+});
+
+test('a stable system wait persists newly observed native and job completions once', async t => {
+  const {project, host, store} = await fixture(t);
+  project.activeTurnId = 'finished_turn';
+  Object.assign(project.generation, {status:'waiting_system', waitingSystem:{requestId:'fixture'}});
+  const saves = [];
+  store.save = async id => saves.push(id);
+  const job = {id:'finished_job', status:'completed', generationId:project.generation.id};
+  await host.turnCompleted(project, {id:'finished_turn'});
+  await host.jobCompleted(project, job);
+  await host.turnCompleted(project, {id:'finished_turn'});
+  await host.jobCompleted(project, job);
+  await host.recover(project);
+  assert.deepEqual(saves, [project.id, project.id]);
 });

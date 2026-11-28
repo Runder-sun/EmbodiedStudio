@@ -5,6 +5,8 @@ const id = { type: 'string', minLength: 1 };
 const ids = { type: 'array', items: id, minItems: 1 };
 const scope = { projectId: id, generationId: id };
 const revision = { revision: id };
+const digest = { type:'string', pattern:'^[a-f0-9]{64}$' };
+export const inspectSections = ['tasks','io','capabilities','requirements','originalRequest','worldContext','jobs','delivery'];
 const environments = { type: 'array', minItems: 1, items: { type: 'object', properties: { revision: id,
   split: { type: 'string', enum: ['train', 'validation', 'test'] }, taskIds: ids }, required: ['revision'], additionalProperties: false } };
 const operation = { requestId: { ...id, description: 'Stable identifier: reuse it for transport retries; use a new identifier for a new attempt.' } };
@@ -20,8 +22,8 @@ function tool(description, properties, required = [], readOnly = false) {
 
 // This is the sole catalog. Studio imports it without starting a server or loading the SDK.
 export const TOOL_SCHEMAS = Object.freeze({
-  project_inspect: tool('Read the preserved request, source paths/hash, capabilities, jobs and delivery gaps. nodeId selects a subtree and its ancestors/external dependencies.',
-    { nodeId: id, baseRevision: id }, [], true),
+  project_inspect: tool('Read the preserved request, source paths/hash, capabilities, jobs and delivery gaps. nodeId selects a subtree and its ancestors/external dependencies. On repeat pass knownSections from the last sectionDigests; omit for a full response.',
+    { nodeId: id, baseRevision: id, knownSections: {type:'object', properties:Object.fromEntries(inspectSections.map(k=>[k,digest])), additionalProperties:false} }, [], true),
   assets_lookup: tool('Search actual models or material packs; inspect a stable asset ID. Search preferred collections first, then broad sources when candidates do not fit. A preferred source is not per-object visual or robot validation.',
     { query: { type: 'string' }, assetId: id, kind: { type: 'string', enum: ['model', 'material'] },
       libraryTier: { type: 'string', enum: ['preferred', 'broad', 'all'] },
@@ -46,6 +48,7 @@ export const TOOL_SCHEMAS = Object.freeze({
     { ...revision, ...operation, taskIds: ids, baseRevision: id, changedNodeIds: retiredChangedNodes, episodeId: id, episodeIds: ids }, ['revision'], true),
   robot_run: tool('Execute the frozen closed-loop expert or an explicitly selected frozen validation program through observe/step, with optional frozen pure numerical planning helpers. robotSetup installs one or more public robot profiles in an independent snapshot without changing the base revision and requires independent behavior; robotSetupRef reuses a frozen installation instead. Each task resets independently; recording and sensor permissions come from its frozen declaration. Job completion, numerical arrival and generated task success are distinct.',
     { ...revision, ...kitOperation, taskIds: ids, repetitions: { type: 'integer', minimum: 1 },
+      pngCompressionLevel: {type:'integer',minimum:0,maximum:9,description:'Lossless PNG level for this recording. The default is 6; lower levels may cost more storage.'},
       rubricSeconds: { type: 'number', exclusiveMinimum: 0,
         description: 'Optional positive finite cumulative grading exchange budget in seconds; omitted uses 30. Requires a frozen environment with adjustableRubricBudget=true. Recorded with the episode and reused by grading replay; does not change physical duration or task meaning.' },
       behavior: { type: 'object', properties: { sourceRef: id, helperRefs: { type: 'array', items: id } }, required: ['sourceRef', 'helperRefs'], additionalProperties: false }, seeds: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 1 },
@@ -63,9 +66,9 @@ export const TOOL_SCHEMAS = Object.freeze({
       controller: { type: 'object', properties: { type: { type: 'string', enum: ['expert', 'policy'] },
         sourceRef: id, policyRef: id, caseId: { ...id, description: 'Select a frozen validation case when multiple cases share policyRef.' }, digest: id }, required: ['type'], additionalProperties: false },
       purpose: { type: 'string', enum: ['demonstration', 'verification', 'probe'] } }, ['revision', 'taskIds', 'requestId']),
-  job: tool('Query, wait or request cancellation for the same persistent job. waitMs is at most 30000; pending is normal. Cancellation is terminal only after remote confirmation.',
-    { jobId: id, action: { type: 'string', enum: ['status', 'wait', 'cancel'] },
-      cursor: { type: 'integer', minimum: 0 }, waitMs: { type: 'integer', minimum: 0, maximum: 30_000 } },
+  job: tool('Query, wait or request cancellation for the same persistent job. waitMs is at most 30000; pending is normal. On repeat pass the same cursor and knownReceipt from receiptDigest to get a compact unchanged reply. Omit knownReceipt for full results. Cancellation is terminal only after remote confirmation.',
+    { jobId: id, action: { type: 'string', enum: ['status', 'wait', 'cancel', 'retry_verification'] }, requestId: id,
+      knownReceipt: digest, cursor: { type: 'integer', minimum: 0 }, waitMs: { type: 'integer', minimum: 0, maximum: 30_000 } },
     ['jobId', 'action']),
   generation_wait_system: tool('Report a major evidenced blocker that cannot be resolved with project edits or public execution controls, and wait for explicit recovery of this same generation. An ordinary timeout alone is not a system blocker: diagnose its phase and budget, then choose a corrected attempt. Explain why the available controls cannot resolve the obstruction. This records the producer claim, not a host severity or quality judgment. Finish the current turn after the receipt; existing jobs remain queryable and are not cancelled.',
     { ...operation, reason: id, evidence: { type: 'array', items: id, minItems: 1 }, jobIds: ids },

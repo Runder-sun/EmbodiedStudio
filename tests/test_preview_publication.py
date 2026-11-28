@@ -97,6 +97,25 @@ class PreviewPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'web preview result'):
             worker.required_files(self.payload, result)
 
+    def test_build_reuses_all_three_verified_files_only_for_matching_inputs(self):
+        project = self.directory.parent.parent
+        self.export(self.directory/'scene-source.usda', self.directory/'preview.glb', {})
+        self.manifest['compiled']['previewInputDigest'] = 'fixture-key'
+        self.manifest['frozenArtifactDigests']['preview.glb'] = worker.digest(self.directory/'preview.glb')
+        for name in ('preview-evidence.json', 'preview-raw.glb'):
+            self.manifest['assets'][name] = worker.digest(self.directory/name)
+        self.publish()
+        worker.save(project/'latest.json', self.manifest)
+        output = self.root/'fresh'; output.mkdir()
+        self.assertFalse(worker.reuse_build_preview(self.root, project, output, 'changed'))
+        self.assertTrue(worker.reuse_build_preview(self.root, project, output, 'fixture-key'))
+        for file in output.iterdir():
+            self.assertEqual(file.read_bytes(), (self.directory/file.name).read_bytes())
+            file.unlink()
+        (self.directory/'preview-raw.glb').write_bytes(b'modified')
+        self.assertFalse(worker.reuse_build_preview(self.root, project, output, 'fixture-key'))
+        self.assertEqual(list(output.iterdir()), [])
+
     def test_scope_and_native_stage_closure_cannot_be_omitted(self):
         for key, value in (('cameraIds', ['front']), ('nodeId', 'room'), ('episode', 'ep'), ('frame', 0)):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'cannot mix'):

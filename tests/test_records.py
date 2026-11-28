@@ -108,6 +108,206 @@ class GeneratedRecordTransactions(unittest.TestCase):
         recorder.begin({'observation': observation(0), 'truth': deepcopy(observation(0))}, session)
         return recorder, session
 
+    def test_step_acknowledgement_follows_persistence_of_the_published_index_name(self):
+        import os
+        import stat
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            rec, session = self.begin(Path(directory))
+            original = os.fsync
+            durable_names = []
+            def sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    durable_names.append(json.loads((rec.directory/'records.json').read_bytes())['committedCycles'])
+                    self.assertEqual(session.state['cycles'], 0)
+                original(fd)
+            try:
+                with patch('runtime.records.os.fsync',side_effect=sync):
+                    rec.commit(observation(0),COMMAND,COMMAND,observation(.02),10,
+                               truth_before=observation(0),truth_after=observation(.02))
+                self.assertEqual(durable_names,[1])
+                self.assertEqual(session.state['cycles'],1)
+            finally:
+                rec.close('completed')
+
+    def test_one_writer_per_lane_can_start_both_file_syncs_in_the_same_wave(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+        from unittest.mock import patch
+        from runtime.records import commit_group
+        import os
+        import stat
+        with tempfile.TemporaryDirectory() as name, ThreadPoolExecutor(4) as pool:
+            pairs = [self.begin(Path(name)/str(i)) for i in range(4)]
+            requests = [(r,dict(before=observation(0),after=observation(.02),target_action=COMMAND,
+                executed_action=COMMAND,physical_steps=10,truth_before=observation(0),truth_after=observation(.02)))
+                for r,_ in pairs]
+            entered, active, peak = Event(), set(), []
+            lock = Lock()
+            sync_file = os.fsync
+            def sync(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    return sync_file(fd)
+                with lock:
+                    active.add(fd)
+                    peak.append(len(active))
+                    if len(active)==8:entered.set()
+                try:
+                    entered.wait(.3)
+                    sync_file(fd)
+                finally:
+                    with lock:active.remove(fd)
+            try:
+                with patch('runtime.records.os.fsync',side_effect=sync):
+                    self.assertEqual(commit_group(pool,requests),[0]*4)
+                self.assertEqual(max(peak),8)
+            finally:
+                for r,_ in pairs:r.close('completed')
+
+    def test_group_persists_a_ready_index_while_a_different_raw_file_is_still_syncing(self):
+        import os
+        import stat
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import patch
+        from runtime.records import commit_group, read_transitions
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
+            pairs = [self.begin(Path(directory)/str(i)) for i in range(4)]
+            requests = [(r,dict(before=observation(0),after=observation(.02),target_action=COMMAND,
+                executed_action=COMMAND,physical_steps=10,truth_before=observation(0),truth_after=observation(.02)))
+                for r,_ in pairs]
+            other_published = Event()
+            blocked = []
+            raw = pairs[-1][0].file.fileno()
+            first_dir = pairs[0][0].directory.stat().st_ino
+            bad_dir = pairs[1][0].directory.stat().st_ino
+            sync_file = os.fsync
+            def sync(fd):
+                descriptor = os.fstat(fd)
+                if fd==raw and not other_published.wait(.5):
+                    blocked.append(True)
+                if stat.S_ISDIR(descriptor.st_mode):
+                    if descriptor.st_ino==first_dir:
+                        self.assertEqual(json.loads((pairs[0][0].directory/'records.json').read_bytes())['committedCycles'],1)
+                        other_published.set()
+                    if descriptor.st_ino==bad_dir:
+                        raise OSError('index name sync failed')
+                sync_file(fd)
+            try:
+                with patch('runtime.records.os.fsync', side_effect=sync):
+                    with self.assertRaisesRegex(OSError,'index name sync failed'):
+                        commit_group(pool,requests)
+                self.assertFalse(blocked)
+                self.assertEqual([r.cycles for r,_ in pairs],[1,0,1,1])
+                self.assertEqual([g.state['cycles'] for _,g in pairs],[1,0,1,1])
+                self.assertTrue(pairs[1][0].failed)
+            finally:
+                for r,_ in pairs:r.close('interrupted')
+            for i,(r,_) in enumerate(pairs):
+                rows,index,tail=read_transitions(r.directory)
+                self.assertEqual((len(rows),index['committedCycles'],tail),(0,0,True) if i==1 else (1,1,False))
+
+    def test_group_index_stays_at_previous_boundary_when_its_data_sync_fails(self):
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        from runtime.records import commit_group
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(2) as pool:
+            pairs = [self.begin(Path(directory)/str(i)) for i in range(2)]
+            requests = [(r,dict(before=observation(0),after=observation(.02),target_action=COMMAND,
+                executed_action=COMMAND,physical_steps=10,truth_before=observation(0),truth_after=observation(.02)))
+                for r,_ in pairs]
+            failed_fd = pairs[0][0].file.fileno()
+            fsync = os.fsync
+            def fail_data(fd):
+                if fd==failed_fd:raise OSError('trajectory writeback failed')
+                fsync(fd)
+            try:
+                with patch('runtime.records.os.fsync',side_effect=fail_data):
+                    with self.assertRaisesRegex(OSError,'trajectory writeback failed'):
+                        commit_group(pool,requests)
+                for i,(rec,grader) in enumerate(pairs):
+                    durable = json.loads((rec.directory/'records.json').read_bytes())
+                    self.assertEqual((durable['committedCycles'],rec.cycles,grader.state['cycles']),(i,i,i))
+            finally:
+                for r,_ in pairs:r.close('interrupted')
+
+    def test_group_flush_executor_failure_closes_every_unpublished_tail_to_retries(self):
+        from runtime.records import commit_group
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            pairs = [self.begin(Path(directory)/str(i)) for i in range(2)]
+            requests = [(rec, dict(before=observation(0), after=observation(.02), target_action=COMMAND,
+                executed_action=COMMAND, physical_steps=10, truth_before=observation(0),truth_after=observation(.02)))
+                for rec,_ in pairs]
+            pool = Mock()
+            pool.submit.side_effect = RuntimeError('sync pool stopped')
+            try:
+                with self.assertRaisesRegex(RuntimeError, 'sync pool stopped'):
+                    commit_group(pool, requests)
+                for rec,_ in pairs:
+                    self.assertTrue(rec.failed)
+                    self.assertEqual(json.loads((rec.directory/'records.json').read_bytes())['committedCycles'],0)
+                    self.assertGreater((rec.directory/'transitions.jsonl').stat().st_size,0)
+            finally:
+                for rec,_ in pairs:rec.close('interrupted')
+
+    def test_group_stages_every_index_before_starting_the_first_flush(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from runtime.records import commit_group
+        from unittest.mock import patch
+        from threading import Event, Lock
+        import os
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(2) as pool:
+            pairs = [self.begin(Path(directory)/str(i)) for i in range(4)]
+            first_flush, lock, staged = Event(), Lock(), []
+            original = os.fsync
+            def flush(fd):
+                with lock:
+                    if not first_flush.is_set():
+                        staged.append(sum(any(rec.directory.glob('records.json.*.tmp')) for rec, _ in pairs))
+                        first_flush.set()
+                original(fd)
+            original_preview = pairs[-1][1].preview
+            def slow_preview(*args):
+                first_flush.wait(.05)
+                return original_preview(*args)
+            pairs[-1][1].preview = slow_preview
+            before, after = observation(0), observation(.02)
+            requests = [(rec, dict(before=before, after=after, target_action=COMMAND, executed_action=COMMAND,
+                physical_steps=10, truth_before=before, truth_after=after)) for rec, _ in pairs]
+            try:
+                with patch('runtime.records.os.fsync', side_effect=flush):
+                    self.assertEqual(commit_group(pool, requests), [0]*4)
+                self.assertEqual(staged, [4])
+            finally:
+                for rec, _ in pairs:rec.close('completed')
+
+    def test_group_commit_joins_all_independent_writers_on_one_lane_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from runtime.records import commit_group
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool:
+            recorders = [self.begin(Path(directory)/str(i))[0] for i in range(4)]
+            before, after = observation(0), observation(.02)
+            requests = []
+            for i, recorder in enumerate(recorders):
+                target = {'arm': [i/10, *HOLD[1:]]}
+                requests.append((recorder, dict(before=before, after=after, target_action=target,
+                    executed_action=target, physical_steps=10, truth_before=before, truth_after=after)))
+            with self.assertRaisesRegex(ValueError, 'independent'):
+                commit_group(pool, [requests[0], requests[0]])
+            requests[1][1]['target_action'] = {'wrong': [1.]}
+            with self.assertRaises(ValueError):
+                commit_group(pool, requests)
+            for i, recorder in enumerate(recorders):
+                recorder.close('interrupted')
+                rows = (recorder.directory/'transitions.jsonl').read_text().splitlines()
+                index = json.loads((recorder.directory/'records.json').read_bytes())
+                self.assertEqual(len(rows), index['committedCycles'])
+                self.assertEqual(len(rows), 0 if i == 1 else 1)
+                if rows:
+                    self.assertAlmostEqual(json.loads(rows[0])['targetAction']['arm'][0], i/10)
+
     def test_reset_is_recorded_once_and_close_does_not_rescore(self):
         with tempfile.TemporaryDirectory() as directory:
             recorder, session = self.begin(directory)
@@ -230,7 +430,7 @@ class RollingRecordCacheTests(unittest.TestCase):
                 for cycle in range(1, 5):
                     self.commit(recorder, cycle*.02, values)
             self.assertEqual(saved.call_count, 0)
-            self.assertEqual(synced.call_count, 8)
+            self.assertEqual(synced.call_count, 12)  # Four cycles, two files and one published directory each.
             recorder.close('completed')
             rows, index, tail = records.read_transitions(directory)
             self.assertEqual((len(rows), index['physicalSteps'], tail), (4, 40, False))
@@ -373,9 +573,9 @@ class RecordsTests(unittest.TestCase):
         import hashlib
         import importlib.util
         root = Path(__file__).parent/'fixtures'
-        source = root/'legacy-kernel/records_v3.py'
         if not (root/'old-v3'/'transitions.jsonl').is_file():
             self.skipTest('archived private v3 capture is not part of the source distribution')
+        source = root/'legacy-kernel/records_v3.py'
         files = [source, *(root/'old-v3').iterdir()]
         before = {str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
         spec = importlib.util.spec_from_file_location('test_original_record_reader',source)
@@ -412,6 +612,33 @@ class RecordsTests(unittest.TestCase):
                 self.assertTrue(load_batch(path)['uncommittedTail'])
             finally:
                 recorder.file.close()
+
+    def test_process_exit_between_durable_row_and_index_rename_keeps_old_commit(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = """import os,sys
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+from tests.test_records import diagnostic_recorder,observation,COMMAND
+from runtime import records
+root=Path(sys.argv[1]);recorder=diagnostic_recorder(root)
+original=records.atomic_json
+def crash(path,value,*,encoded=None,before_replace=None):
+    def boundary():
+        before_replace()
+        os._exit(72)
+    return original(path,value,encoded=encoded,before_replace=boundary)
+with patch.object(records,'atomic_json',crash):
+    recorder.commit(observation(0),COMMAND,COMMAND,observation(.02),10,
+                    truth_before=deepcopy(observation(0)),truth_after=deepcopy(observation(.02)))
+"""
+            self.assertEqual(subprocess.run([sys.executable,'-c',script,str(root)]).returncode,72)
+            from runtime.records import read_transitions
+            rows,index,tail = read_transitions(root)
+            self.assertTrue(tail)
+            self.assertEqual((rows,index['committedCycles'],index['committedBytes']),([],0,0))
 
     def test_failed_data_fsync_does_not_allow_a_later_commit_or_success(self):
         from unittest.mock import patch

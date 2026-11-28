@@ -1,7 +1,7 @@
+from importlib.util import find_spec
 """SYSTEM_VERIFY_ONLY: native-I/O CPU behavior; no mock result qualifies physical execution."""
 from contextlib import nullcontext
 from copy import deepcopy
-from importlib.util import find_spec
 import sys
 import tempfile
 import threading
@@ -195,7 +195,7 @@ class NativeEnvironmentTests(unittest.TestCase):
         temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
         env.directory=Path(temporary.name);env._closed=False;env._failed=None;env.recorder=None
         env._operation_lock=threading.Lock();env._simulation_time=.01;env.time_origin=.01
-        env.physical_seconds=.04;env.steps=0;env._sample_times={};env._particle_cache={};env._contact_cache={};env.task=None
+        env.physical_seconds=.04;env.steps=0;env._sample_times={};env.latest_camera_frames={};env._particle_cache={};env._contact_cache={};env.task=None
         env.capture_frame=Mock();env._publish_policy_frames=Mock()
         def clock():return {'time':env.steps/200,'simulationTime':.01+env.steps/200,
             'timeOrigin':.01,'physicsStep':env.steps,'stageId':9}
@@ -284,14 +284,14 @@ class NativeEnvironmentTests(unittest.TestCase):
 
     def test_native_contact_projection_preserves_uint64_ids_and_empty_buffer_shape(self):
         paths=['/World/a','/World/b','/World/c','/World/d']
-        empty=simulation._native_contact_arrays({'headerCount':0,'dataCount':0,'headers':[]},paths)
+        empty=simulation._native_contact_arrays(([],[]),9,lambda value:0)
         self.assertEqual(empty['headers'].shape,(0,13));self.assertEqual(empty['points'].shape,(0,3))
-        copied={'headerCount':1,'dataCount':1,'headers':[{'stageId':9,'eventCode':1,
-            'actor0Id':str(2**63+1),'actor1Id':'12','collider0Id':'13','collider1Id':'14',
-            'actor0':paths[0],'actor1':paths[1],'collider0':paths[2],'collider1':paths[3],
-            'proto0':2**32-1,'proto1':2**32-1,'offset':0,'count':1,
-            'points':[{'positionWorldM':[.1,.2,.3],'impulseNative':[0,0,.2]}]}]}
-        values=simulation._native_contact_arrays(copied,paths)
+        ids=[2**63+1,12,13,14]
+        header=SimpleNamespace(stage_id=9,type=1,actor0=ids[0],actor1=12,collider0=13,collider1=14,
+            proto_index0=2**32-1,proto_index1=2**32-1,contact_data_offset=0,num_contact_data=1)
+        point=SimpleNamespace(position=[.1,.2,.3],normal=[0,0,1],impulse=[0,0,.2],separation=0.,
+            face_index0=0,face_index1=0,material0=0,material1=0)
+        values=simulation._native_contact_arrays(([header],[point]),9,ids.index)
         self.assertEqual(values['headers'].dtype,np.uint64)
         self.assertEqual(int(values['headers'][0,1]),2**63+1)
         self.assertEqual(values['headers'][0,9:].tolist(),[0,1,2,3])
@@ -338,6 +338,26 @@ class NativeEnvironmentTests(unittest.TestCase):
             self.assertEqual(env._enable_native_contact_reports(),[])
         self.assertEqual(env.stage.GetRootLayer().ExportToString(),before)
 
+    def test_native_contact_discovery_keeps_frozen_actor_indices_after_installation(self):
+        import pxr
+        from pxr import Usd,UsdGeom,UsdPhysics
+        env=object.__new__(simulation.Environment);env.stage=Usd.Stage.CreateInMemory()
+        UsdPhysics.Scene.Define(env.stage,'/World/physicsScene')
+        body='/World/z_body'; other='/World/z_support'; robot='/World/robot/model/finger'
+        UsdPhysics.RigidBodyAPI.Apply(UsdGeom.Xform.Define(env.stage,body).GetPrim())
+        for path in (other,robot):UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(env.stage,path).GetPrim())
+        source={'reader':'contact_report','path':'/World/physicsScene','actors':[body],'field':'headers'}
+        stream={'source':source,'actorPaths':[body,other]}
+        env.io={'streams':{'contacts':stream}}
+        with patch.object(pxr,'PhysicsSchemaTools',SimpleNamespace(),create=True), \
+             patch.object(pxr,'PhysxSchema',SimpleNamespace(PhysxContactReportAPI=Mock()),create=True):
+            self.assertEqual(env._enable_native_contact_reports(),[body,other,robot])
+            stream['actorPaths']=[body,other,robot]
+            self.assertEqual(env._enable_native_contact_reports(),[body,other,robot])
+            env.stage.RemovePrim(other)
+            with self.assertRaisesRegex(ValueError,'frozen contact actor'):
+                env._enable_native_contact_reports()
+
     def test_contact_reads_reject_unknown_paths_and_mismatched_native_ids_before_caching(self):
         import pxr
         paths=['/World/a','/World/b','/World/a/collider','/World/b/collider']
@@ -353,12 +373,15 @@ class NativeEnvironmentTests(unittest.TestCase):
                 with self.subTest(failure=failure,field=key):
                     env=object.__new__(simulation.Environment);env.stage_id=9;env.native_contact_paths=paths
                     env._contact_cache={};env._clock=Mock(return_value={'stageId':9,'physicsStep':1})
-                    copied={'headerCount':1,'dataCount':0,'headers':[deepcopy(row)]}
-                    if failure=='unknown_path':copied['headers'][0][key]='/World/missing'
-                    else:copied['headers'][0][key+'Id']='99'
-                    tools=SimpleNamespace(intToSdfPath=lambda value:'unused',sdfPathToInt=native_ids.__getitem__)
-                    with patch.dict(sys.modules,modules),patch.object(pxr,'PhysicsSchemaTools',tools,create=True), \
-                            patch.object(simulation,'_copy_public_contacts',return_value=copied):
+                    env._contact_indices={};env._contact_path_indices={p:i for i,p in enumerate(paths)}
+                    header=SimpleNamespace(type=1,stage_id=9,contact_data_offset=0,num_contact_data=0,
+                        proto_index0=0,proto_index1=0,actor0=1,actor1=2,collider0=3,collider1=4)
+                    setattr(header,key,99)
+                    decode={i:p for p,i in native_ids.items()}
+                    decode[99]='/World/missing' if failure=='unknown_path' else row[key]
+                    tools=SimpleNamespace(intToSdfPath=decode.__getitem__,sdfPathToInt=native_ids.__getitem__)
+                    modules['omni.physx'].get_physx_simulation_interface=lambda:SimpleNamespace(get_contact_report=lambda:([header],[]))
+                    with patch.dict(sys.modules,modules),patch.object(pxr,'PhysicsSchemaTools',tools,create=True):
                         with self.assertRaisesRegex(ValueError,'outside the frozen actual actor/collider map'):
                             env._read_contact_report({'field':'headers'})
                     self.assertEqual(env._contact_cache,{})
