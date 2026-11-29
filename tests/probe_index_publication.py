@@ -1,7 +1,11 @@
 """Measure index publication on the isolated long-recording fixture."""
+import argparse
 from contextlib import ExitStack
+import gzip
+import json
 import os
 from pathlib import Path
+import sys
 from time import monotonic_ns
 from unittest.mock import patch
 
@@ -72,3 +76,38 @@ class PublicationTrace:
             return original(count, write, publish)
 
         stack.enter_context(patch.object(policy_batch, 'run_policy_batch', traced))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--lanes', type=int, choices=(8, 16, 32), default=32)
+    args = parser.parse_args()
+    args.shards = 1
+    # The independent reader is executed from the original fixture under its frozen PYTHONPATH.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import probe_record_service
+
+    trace = PublicationTrace()
+    with ExitStack() as stack:
+        trace.install(stack)
+        probe_record_service.run(args)
+    assert len(trace.cycles) == probe_record_service.CYCLES
+    for start, end, lanes in trace.cycles:
+        assert len(lanes) == args.lanes
+        for row in lanes.values():
+            assert row.keys() == set(PHASES)
+            assert start <= min(row[k][0] for k in PHASES)
+            assert max(row['trajectorySync'][1], row['indexSync'][1]) <= row['replace'][0]
+            assert row['replace'][1] <= row['directorySync'][0] <= row['directorySync'][1] <= end
+    with gzip.open(args.output / 'publication.jsonl.gz', 'xt', compresslevel=3) as file:
+        for cycle in trace.cycles:
+            file.write(json.dumps(cycle, separators=(',', ':')) + '\n')
+    if trace.cohorts:
+        assert sum(size for _, size in trace.cohorts) == args.lanes * probe_record_service.CYCLES
+        (args.output / 'cohorts.json').write_text(json.dumps(trace.cohorts))
+
+
+if __name__ == '__main__':
+    main()

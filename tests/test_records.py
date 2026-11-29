@@ -572,17 +572,20 @@ class RecordsTests(unittest.TestCase):
     def test_historical_v3_uses_its_original_reader_without_promoting_old_records(self):
         import hashlib
         import importlib.util
+        import os
         root = Path(__file__).parent/'fixtures'
-        if not (root/'old-v3'/'transitions.jsonl').is_file():
+        supplied = os.environ.get('EMBODIEDSTUDIO_V3_FIXTURE')
+        capture = Path(supplied) if supplied else root/'old-v3'
+        if not supplied and not (capture/'transitions.jsonl').is_file():
             self.skipTest('archived private v3 capture is not part of the source distribution')
         source = root/'legacy-kernel/records_v3.py'
-        files = [source, *(root/'old-v3').iterdir()]
+        files = [source, capture/'records.json', capture/'transitions.jsonl']
         before = {str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
         spec = importlib.util.spec_from_file_location('test_original_record_reader',source)
         original = importlib.util.module_from_spec(spec); spec.loader.exec_module(original)
-        batch = original.load_batch(root/'old-v3')
+        batch = original.load_batch(capture)
         self.assertEqual(batch['actions'].shape,(40,8)); self.assertEqual(batch['observations'].shape,(40,18))
-        with self.assertRaisesRegex(ValueError,'protocol'): load_batch(root/'old-v3')
+        with self.assertRaisesRegex(ValueError,'protocol'): load_batch(capture)
         self.assertEqual(before,{str(path):hashlib.sha256(path.read_bytes()).hexdigest() for path in files})
     def test_failed_index_publication_keeps_the_previous_commit_on_close(self):
         from copy import deepcopy

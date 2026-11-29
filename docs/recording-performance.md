@@ -34,3 +34,30 @@ python -BP snapshot/tests/probe_two_group_recovery.py "$PWD"
 Start in a new verification directory with at least 40 GiB free. The probe creates independent outputs for each trial. In the counterbalanced runs, each 50-cycle window switches between serial and overlapping service. In the sustained run the two groups advance continuously. Inspect each trial's `result.json`, `trace.json`, and training-reader receipts. The recovery fixture kills only its own writer, verifies the committed prefixes using the frozen reader and retries the known missing final step. Recovery of a live physics world or a power failure requires a separate test.
 
 For a portable qualification input, `input-contract.json` has the shape `{"io": ..., "task": ..., "grade": ...}`. The grade's `sourceFiles[sourceRef]` must hash to its frozen SHA-256. Each lane's initial snapshot and camera contract come from its own `records.json`. The source receipt must report a successful real execution. The concurrent reader checks both sealed inputs and growing output prefixes. The final reader validates all 64 episodes and their media. Run `python -m unittest tests.test_two_group_service` to exercise the scheduling invariants without these physical inputs.
+
+## Single-group, phase and recovery probes
+
+Use the same verification workspace, four source episodes, input contract, snapshot environment and independent reader described above. Run from the root of that workspace. Each recording trial requires an unused direct child output directory.
+
+```sh
+python -BP snapshot/tests/probe_record_service.py --root "$PWD" --output "$PWD/record" --lanes 8
+python -BP snapshot/tests/probe_index_publication.py --root "$PWD" --output "$PWD/publication" --lanes 8
+python -BP snapshot/tests/probe_preparation_timing.py --root "$PWD" --output "$PWD/preparation" --lanes 8
+python -BP snapshot/tests/probe_preparation_recovery.py "$PWD"
+```
+
+The phase probes accept 8, 16 or 32 lanes. Publication timing records the two file synchronizations, index replacement and parent-directory synchronization. Preparation timing records per-thread CPU and disjoint critical-path wall time. The single-group recorder checks concurrent reads of the supplied sealed inputs, scans every completed output through the frozen reader, and keeps one verified replica per physical input. The seven interruption tests use a separate `single-recovery/` workspace. They interrupt only their own writer after scoring, staging, trajectory sync, temporary-index sync, renaming, directory sync or acknowledgement. Retry replays a known missing final row.
+
+After the two-group crash qualification succeeds, rebuild missing videos from committed PNG references:
+
+```sh
+python -BP snapshot/tests/probe_recovered_video.py "$PWD"
+```
+
+The tool checks source PNG digests, H.264 geometry, cadence and frame count, then compares decoded RGB with the corresponding uninterrupted `sustained` run. It publishes each complete file after verification; an already verified video keeps its path, inode and modification time. Use `--lane 0` to check one lane.
+
+For preview diagnosis, `tests/probe_preview_geometry_coverage.py --source SCENE.usda --evidence BINDINGS.json` compares visible native render primitives with the actual export bindings and checks the USD digest. `tests/probe_web_preview.py --output NEW_DIR` uses the configured Isaac/Kit GPU environment to generate two small independent preview fixtures. `tests/probe_franka_initial_state.py --help` describes the CPU writer and independent reader for a measured Franka initial state. Supply your own matching USD, measurements and dependencies. Each measures its stated scope.
+
+The optional `EMBODIEDSTUDIO_V3_FIXTURE` environment variable points the historical reader regression to an operator-supplied 40-step v3 archive with its original action layout. Run `python -m tests.run_suite tests.test_records.RecordsTests.test_historical_v3_uses_its_original_reader_without_promoting_old_records`. The test reads the old source and preserves its bytes. It checks that the current protocol rejects the historical record when called as a current dataset.
+
+The standalone partial-material probe accepts `--usd EXPORTED.usda --glb RAW.glb --mdl-root SDK_MDL_BASE --directory NEW_DIR`. It checks the locked OmniPBR module digests before comparing the saved native mesh/material bindings and constant factors. Use `python tests/probe_franka_materials.py --help` for the entry point. Its partial checks cover neither emission calibration nor full BSDF equivalence.

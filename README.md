@@ -70,6 +70,8 @@ For the full suite, run `python -m tests.run_suite` in a Linux Isaac Sim environ
 
 The recorder keeps directly readable JSONL and confirms each control step after its durable index publication. See the [release notes and two-group qualification](docs/recording-performance.md) for recovery, export helpers and measured throughput.
 
+[Product parity audit and qualification entry points](docs/product-release-audit.md)
+
 ## License
 
 See the [source license](LICENSE) and [third-party terms](THIRD_PARTY.md). Asset, model and dataset licenses depend on their sources.
