@@ -6,7 +6,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { pipeline } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { ROOT, config, configuration as startupConfiguration, loadConfiguration, resolveCodexCommand } from './config.mjs';
+import { ROOT, configuration as startupConfiguration, loadConfiguration, resolveCodexCommand } from './config.mjs';
 import { Store, contentHash, requiredOutputs } from './store.mjs';
 import { createTools } from './tools.mjs';
 import { TOOL_SCHEMAS } from './mcp.mjs';
@@ -732,14 +732,15 @@ export async function createStudio({ store: suppliedStore, remote = remoteFiles.
   if (configured && bridge) { bridge.onEvent = onCodexEvent; bridge.onRequest = onRequest; }
 
   function instructions(project) {
+    const { runtimeMode, remoteHost, remoteRoot } = configuration.value;
     return `你是 SceneAgent 场景工程师，和用户用通俗中文交流，保留完整原生文件与工具能力。\n` +
-      `工程目录：${store.directory(project.id)}；内核目录：${ROOT}。原始要求在 request.md。\n` +
+      `工程目录：${store.directory(project.id)}；内核目录：${ROOT}。原始要求在 request.md。计算主机：${runtimeMode === 'ssh' ? remoteHost : '工作台本机'}。\n` +
       `生成时显式使用 scene-generation 技能，按需读其 references/api.md；仅在本次 requiredOutputs 包含 demonstrations 时自主试验并产出可独立重跑的冻结闭环行为程序。完整项目与生成任务标识以当前输入为准。\n` +
       (project.generation?.recordOnlyVideos ? recordingInstruction(project)
         : '源程序保留在工作台主机，资产与执行数据在仿真主机。你自主召集直接子代理 scene_quality_review 专职独立审核；它不兼任作者、不再委派，按技能独立审核，你自主修正并复审当前版本。交付提供 review 原生最终指针，宿主只核回执来源、当前版本绑定和固定执行集合，本次选定产物的消费者检查技术完整性；具体质量由内部审核者判断。\n') +
-      (!project.generation?.recordOnlyVideos && project.generation?.deliveryContract === 'producer-exports-v1' ? `本次采用 producer-exports-v1 交付合同：你及子代理可写本工程 delivery/ 和4090的 ${config.remoteRoot}/projects/${project.id}/delivery/；在其中自主编写、运行和修复交付程序与隔离依赖，按 references/delivery.md 输出并实际读取本次选定产物，内部审核回执绑定 producedArtifacts 清单。物理源不得导入 delivery/，修格式无需重建场景。\n` : '') +
+      (!project.generation?.recordOnlyVideos && project.generation?.deliveryContract === 'producer-exports-v1' ? `本次采用 producer-exports-v1 交付合同：你及子代理可写本工程 delivery/ 和计算主机的 ${remoteRoot}/projects/${project.id}/delivery/；在其中自主编写、运行和修复交付程序与隔离依赖，按 references/delivery.md 输出并实际读取本次选定产物，内部审核回执绑定 producedArtifacts 清单。物理源不得导入 delivery/，修格式无需重建场景。\n` : '') +
       (!project.generation?.recordOnlyVideos && project.generation?.videoOnly ? '本次 videoOnly=true：机器人产品只交完整原始执行视频及来源映射，不生成 LeRobot/HDF5 或训练数据。按 references/delivery.md 的仅视频合同交付；真实执行、成功证据和独立内审仍保留。\n' : '') +
-      `你及所有子代理可写当前生成工程的源程序和必要辅助文件，以及仿真主机当前数据根 ${config.remoteRoot}/assets/imports/${project.id}/ 或 ${config.remoteRoot}/assets/imports/robots/${project.id}/ 下的独立新目录。已有库文件、其他工程与旧仓库保持只读；不执行模型附带脚本。Studio 内核目录中的 src、runtime、tests、skills、配置、宿主状态与服务均只读。普通超时由你读取原作业阶段、performance和实际预算，诊断后调整项目或workerTimeoutSeconds并决定新的有意尝试；不要原样盲目重跑，不降低原任务或必要记录要求。只有确认重大阻碍无法在项目与公开执行权限内解决时，用generation_wait_system说明实际证据及为何现有处理手段不足，收到回执后结束当前轮次，由系统开发代理处理；不得为修改系统源码、配置、技能或服务自行修复、申请提权或重启服务。`;
+      `你及所有子代理可写当前生成工程的源程序和必要辅助文件，以及仿真主机当前数据根 ${remoteRoot}/assets/imports/${project.id}/ 或 ${remoteRoot}/assets/imports/robots/${project.id}/ 下的独立新目录。已有库文件、其他工程与旧仓库保持只读；不执行模型附带脚本。Studio 内核目录中的 src、runtime、tests、skills、配置、宿主状态与服务均只读。普通超时由你读取原作业阶段、performance和实际预算，诊断后调整项目或workerTimeoutSeconds并决定新的有意尝试；不要原样盲目重跑，不降低原任务或必要记录要求。只有确认重大阻碍无法在项目与公开执行权限内解决时，用generation_wait_system说明实际证据及为何现有处理手段不足，收到回执后结束当前轮次，由系统开发代理处理；不得为修改系统源码、配置、技能或服务自行修复、申请提权或重启服务。`;
   }
   function recordingInstruction(project) {
     return `本次用户显式 recordOnlyVideos=true、videoOnly=true、recordOnlyTaskIds=${JSON.stringify(project.generation.recordOnlyTaskIds)}：此要求优先于历史 producer-exports-v1、内审和交付要求，跳过所有视频的独立审核和交付检查；不召集 scene_quality_review，不制作 producedArtifacts，不调用 project_deliver，不导出训练数据。每个锁定任务保留一条真实机器人从原初态完整完成原任务的成功视频，已有真实成功记录直接复用，完成后只报告原始视频引用、taskId、revision、episodeId。原场景、物理、任务完成条件及全部失败、中断、源和执行记录保持。\n`;

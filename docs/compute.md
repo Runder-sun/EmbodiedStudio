@@ -1,6 +1,6 @@
 # Configure the simulation host
 
-The workbench runs on your workstation. It can dispatch simulation locally on an x86-64 Linux RTX machine or over SSH to one. The runtime targets Isaac Sim `6.0.0.1`, Python 3.12 and PhysX. Set up the NVIDIA driver and Linux bubblewrap first. See the [NVIDIA installation guide](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/install_python.html) and [driver requirements](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/requirements.html).
+The workbench runs on your workstation. It can dispatch simulation locally on an x86-64 Linux RTX machine or over SSH to one. The runtime targets Isaac Sim `6.0.0.1`, Python 3.12 and PhysX. Set up the NVIDIA driver, Linux bubblewrap, FFmpeg, and Python 3.12 with pip and venv support first. On Debian or Ubuntu the separate python3.12-venv package supplies ensurepip. Confirm the compute account can reach the PyTorch, PyPI and NVIDIA indexes using its normal proxy settings when needed. See the [NVIDIA installation guide](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/install_python.html) and [driver requirements](https://docs.isaacsim.omniverse.nvidia.com/6.0.0/installation/requirements.html).
 
 ## Choose the deployment
 
@@ -32,11 +32,21 @@ For a single Linux workstation, set `runtimeMode` to `local` and use local absol
 
 Install and sign in to Codex on the machine that starts Studio. Use the same OS account for both. Run `codex login status` and `codex app-server --help` to check the installation. Studio launches the CLI through `codexBinary`, defaulting to `codex` on the command search path. An omitted `codexModel` uses the CLI's default. The released workbench connects to the native app server and uses its skill, local tool and subagent capabilities.
 
+## Install the delivery readers
+
+For full generation, install the CPU readers on the Linux compute host before starting a project. Unpack the public source there and run the following from its top directory. Set `STUDIO_DATA` to the same absolute path you configured as `remoteRoot`. The installer uses the system Python 3.12 and pip (22.3 or later), verifies the Harbor and robomimic sources, and checks imports using the same interpreter and paths as the receiver. The first installation needs access to PyPI, GitHub and the PyTorch CPU wheel hosts.
+
+```sh
+python3.12 setup/install_delivery_readers.py "$STUDIO_DATA"
+python3.12 setup/install_delivery_readers.py "$STUDIO_DATA" --check
+```
+
+The installer creates `envs/delivery-readers-v1` and `tools/delivery-readers-v1` under that data root. On an existing installation, run the check alone. A failed installation retains its files for diagnosis. Move the incomplete reader directories aside before a clean retry. The generator uses these readers for ATIF, LeRobot and HDF5. [Delivery contract](../skills/scene-generation/references/delivery.md)
+
 ## Optional runtime components
 
 - **Robot and scene assets.** Follow the [asset setup guide](assets.md) for individual imports, a searchable library and robot packages.
 - **Numerical planning.** The included cuRobo integration expects the exact revision in [requirements-motion.txt](../requirements-motion.txt), the SDK Warp distribution, and a verified local `runtime/motion-dependencies.json`. This file identifies the interpreter, actual loaded library paths, dependency byte hashes and ABI. The workbench includes it in the frozen runtime packet when present. Check planning capability in `health` before selecting this backend. The lab's machine-specific profile is excluded. The [native compatibility probe](../tests/probe_motion_backend.py) can characterize a prepared local profile. It records the compatibility checks and source identity on the target compute host.
-- **Training format readers.** [examples/delivery-requirements.txt](../examples/delivery-requirements.txt) documents the separate Linux CPython 3.12 reader environment for LeRobot and HDF5. Follow the [delivery contract](../skills/scene-generation/references/delivery.md) for the required formats and consumer checks. Preserve existing frozen runtime snapshots when reusing old artifacts.
 
 ## Multi-GPU collection and diagnostics
 

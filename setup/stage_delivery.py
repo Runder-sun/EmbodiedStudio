@@ -182,7 +182,7 @@ if __name__ == '__main__':
     parser.add_argument('project')
     parser.add_argument('version')
     parser.add_argument('--basis')
-    parser.add_argument('--config', type=Path, default=Path(__file__).resolve().parents[1]/'studio.config.json')
+    parser.add_argument('--config', type=Path, default=Path(os.environ.get('SCENEAGENT_CONFIG') or Path(__file__).resolve().parents[1]/'studio.config.json'))
     args = parser.parse_args()
     config = json.loads(args.config.read_bytes())
     workspace = (args.config.resolve().parent/config.get('workspaceRoot',
@@ -192,7 +192,7 @@ if __name__ == '__main__':
         raise ValueError('missing local delivery directory')
     program = Path(__file__).read_text().split("if __name__ == '__main__':",1)[0]+'receive()'
     execute = [config['remotePython'],'-I','-B','-c',program]
-    if config.get('runtimeMode') != 'local':
+    if config.get('runtimeMode', 'ssh' if config.get('remoteHost') else 'local') == 'ssh':
         execute = ['ssh','-C','-o','BatchMode=yes','-o','ConnectTimeout=12','-o','ServerAliveInterval=15',
                    '--',config['remoteHost'],shlex.join(execute)]
     print(json.dumps(send(source,[config['remoteRoot'],args.project,args.version,args.basis],execute)))

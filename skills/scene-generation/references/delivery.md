@@ -145,7 +145,7 @@ Document the task, entity bindings, permitted observations/actions, initial stat
 
 ## Official CPU tools
 
-Get the data root from the host project instructions. This deployment uses `envs/delivery-readers-v1/bin/python` under that root and pins official sources under `tools/delivery-readers-v1/`. `project_inspect.runtimeExecution` identifies the simulation SDK. Use the separate CPU interpreter for formats. `environment.json` records dependencies and provenance. Keep the shared tools and SDK unchanged.
+Get the data root from the host project instructions. The public installer (see [compute setup](../../../docs/compute.md#install-the-delivery-readers)) creates `envs/delivery-readers-v1/bin/python` under that root and pins official sources under `tools/delivery-readers-v1/`. `project_inspect.runtimeExecution` identifies the simulation SDK. Use the separate CPU interpreter for formats. `environment.json` records dependencies and provenance. Keep the shared tools and SDK unchanged.
 
 LeRobot and h5py are installed libraries. The official Harbor wheel and pinned robomimic source supply only the required models/readers, without the full Harbor scheduler or robomimic simulation/training dependencies. Add the two pinned paths for the actual data root in your exporter and use the official APIs.
 

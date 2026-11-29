@@ -4,7 +4,7 @@ import { parseRange, publicProject, createStudio } from '../src/server.mjs';
 import { validId, quote } from '../src/config.mjs';
 import { validateArtifactPath } from '../src/remote.mjs';
 import { Store } from '../src/store.mjs';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -203,7 +203,10 @@ test('each generation turn receives its current scene-only scope without an unco
   const root = await mkdtemp(path.join(tmpdir(), 'sceneagent-scene-only-input-'));
   const store = await new Store({ root }).load(), starts = [], turns = [];
   const project = await store.create({ name: 'SYSTEM_VERIFICATION_ONLY scene scope', prompt: '只生成场景与评测环境' });
-  const studio = await createStudio({ store, port: 0, traceSync: async () => {},
+  const configFile = path.join(root, 'config.json');
+  await writeFile(configFile, JSON.stringify({remoteHost: 'my-simulator', remoteRoot: '/data/studio',
+    remotePython: '/opt/sdk/bin/python', workspaceRoot: root}));
+  const studio = await createStudio({ store, configFile, port: 0, traceSync: async () => {},
     bridge: { async start() {}, async close() {}, status: () => ({ ready: true }),
       async startThread(options) { starts.push(options); return { id: 'scope-thread' }; },
       async turn(id, input) { turns.push({ id, input }); return { id: 'scope-turn', status: 'inProgress' }; },
@@ -219,6 +222,9 @@ test('each generation turn receives its current scene-only scope without an unco
     assert.match(turns.at(-1).input, /家具关节.*物理.*评分/);
   }
   assert.equal(starts.length, 1);
+  assert.match(starts[0].instructions, /my-simulator/);
+  assert.match(starts[0].instructions, /\/data\/studio\/projects\//);
+  assert.doesNotMatch(starts[0].instructions, /4090/);
   assert.doesNotMatch(starts[0].instructions, /；自主试验并产出可独立重跑的冻结闭环行为程序。/);
   assert.match(starts[0].instructions, /仅在.*demonstrations.*行为/);
 });

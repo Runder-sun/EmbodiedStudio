@@ -24,6 +24,8 @@ You can open the workbench with just Node.js. To generate a scene, sign in to yo
 
 If you already have Isaac Sim, enter its Python path in Settings. Otherwise, save a draft and select **Isaac Sim environment** in the installer. Once the environment is ready, check the compute host, choose a GPU, save and activate the draft, and restart Studio. Studio uses Isaac Sim `6.0.0.1` with Python 3.12. [Setup walkthrough](docs/compute.md)
 
+Before starting a full generation, install and check the [delivery readers on the compute host](docs/compute.md#install-the-delivery-readers).
+
 ## Try a tabletop task
 
 Create a project and paste this into the prompt box:

@@ -413,7 +413,7 @@ async function downloadOnlineAsset(value, { signal } = {}) {
     const remaining = 30 - (Date.now() - started) / 1000;
     if (remaining <= 0) throw new Error('在线模型下载超过30秒');
     const response = await new Promise((resolve, reject) => {
-      // Use the existing Mac system route. No personal curl config or unchecked redirects.
+      // Use the workbench system route. No personal curl config or unchecked redirects.
       const child = spawn('/usr/bin/curl', ['-q', '--silent', '--show-error', '--proto', '=https',
         '--noproxy', '*', '--max-time', String(remaining), '--connect-timeout', '10',
         '--max-filesize', String(maximum), '--dump-header', '/dev/fd/3',
@@ -476,7 +476,7 @@ async function downloadOnlineAsset(value, { signal } = {}) {
     return { bytes:response.bytes, retrieval:{ url:value, finalUrl:url.toString(), httpStatus:200,
       contentType:response.fields['content-type'] || '', bytes:response.bytes.length,
       retrievedAt:new Date().toISOString(), sha256:createHash('sha256').update(response.bytes).digest('hex'),
-      transport:'mac_system_https_to_4090' } };
+      transport:'workbench_https' } };
   }
 }
 

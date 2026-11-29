@@ -1,6 +1,7 @@
 """Independent transfer fixture, including interruption before the directory is published."""
 from pathlib import Path
 import json
+import os
 from unittest.mock import patch
 import subprocess
 import sys
@@ -10,6 +11,23 @@ from setup import stage_delivery as stage
 
 
 class StagedDeliveryTests(unittest.TestCase):
+    def test_cli_uses_selected_config_and_implicit_local_compute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            data = root/'compute data'
+            (data/'projects'/'p').mkdir(parents=True)
+            version = root/'workspace/projects/p/delivery/v1'
+            version.mkdir(parents=True)
+            (version/'sample').write_bytes(b'fixture')
+            config = root/'user.json'
+            config.write_text(json.dumps({'remoteRoot':str(data),'remotePython':sys.executable}))
+            result = subprocess.run([sys.executable,stage.__file__,'p','v1'], cwd=root,
+                                    env={**os.environ,'SCENEAGENT_CONFIG':str(config)},
+                                    capture_output=True,text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)['complete'])
+            self.assertEqual((data/'projects/p/delivery/v1/sample').read_bytes(), b'fixture')
+
     def test_sender_uses_unchanged_files_but_receiver_verifies_independently(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)/'source'

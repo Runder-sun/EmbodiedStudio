@@ -63,6 +63,7 @@ test('online import uses the final HTTP response and never inherits an informati
     const result = await f.download('https://models.example.com/model.glb');
     assert.equal(result.retrieval.httpStatus, 200);
     assert.equal(result.retrieval.contentType, 'model/gltf-binary');
+    assert.equal(result.retrieval.transport, 'workbench_https');
     assert.equal(f.commands.length, 1);
   }
   const f = await downloadFixture([{ rawHeaders:'HTTP/1.1 103 Early Hints\r\n\r\n' }]);

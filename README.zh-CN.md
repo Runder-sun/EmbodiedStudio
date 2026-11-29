@@ -24,6 +24,8 @@ npm start
 
 已经装了 Isaac Sim，就在「设置」里填它的 Python 路径。还没装的话，先保存草稿，再从安装项里选「Isaac Sim 环境」。环境准备好后，检测计算主机、选好显卡、保存并启用草稿，再重启 Studio。当前使用 Isaac Sim `6.0.0.1` 和 Python 3.12。 [部署详解（英文）](docs/compute.md)
 
+要完整生成并交付训练数据，先在计算主机按[交付读取环境安装说明](docs/compute.md#install-the-delivery-readers)安装并检查格式工具。
+
 ## 先试一个桌面任务
 
 新建工程，在输入框里试试这句。
