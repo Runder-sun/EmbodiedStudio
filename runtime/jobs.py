@@ -485,8 +485,11 @@ def _terminal(directory, state, result=None, error=None, finalize=None, performa
             if finalize:
                 with measure('publication', performance['counters'] if performance else None):
                     result = finalize(result)
-            atomic_json(directory / 'result.json', result)
-            event = {'type': 'result', 'result': result}
+            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            atomic_json(directory / 'result.json', result, encoded=encoded)
+            # The full result is already returned at the top level. A resultRef would
+            # incorrectly declare this job-private file as a project artifact.
+            event = {'type': 'result', 'resultSha256': hashlib.sha256(encoded.encode()).hexdigest()}
         else:
             (directory / 'result.json').unlink(missing_ok=True)
             event = {'type': 'cancelled' if state == 'cancelled' else 'error',
@@ -1229,24 +1232,35 @@ def resume_verification(directory, attempt, required_files, finalize):
 
 
 def inspect(root, id, action='status', cursor=0, wait_seconds=0):
-    if action not in ('status', 'wait', 'cancel'):
+    if action not in ('status', 'wait', 'cancel', 'cancel_before_start'):
         raise ValueError('unknown job action')
     directory = Path(root) / 'jobs' / valid_id(id)
     deadline = time.monotonic() + min(30, max(0, float(wait_seconds)))
     while True:
         status = json.loads((directory / 'status.json').read_text())
         ended_here = False
-        if action == 'cancel':
+        if action in ('cancel', 'cancel_before_start'):
             with terminal_lock(directory):
                 status = json.loads((directory / 'status.json').read_text())
-                if status['state'] in ('queued', 'running'):
-                    worker = None if status.get('verificationAttempt') else _stop_worker(directory)
-                    stop_process_group(status)
-                    _release_stopped_reservation(root, directory, status, worker)
-                    (directory / 'result.json').unlink(missing_ok=True)
-                    status.update(state='cancelled', finishedAt=time.time(), error='cancelled by user')
+                prestart = action == 'cancel_before_start'
+                started = prestart and (status.get('verificationAttempt') or any((directory/name).exists() for name in
+                    ('kit.log', 'worker-process.json', 'result.json')))
+                if status['state'] in ('queued', 'running') and (not prestart or not started):
+                    event = {'type': 'cancelled', 'jobId': id}
+                    if prestart:
+                        # The supervisor rechecks status under this lock before spawning Kit.
+                        # Let it unwind any concurrently acquired reservation on its own.
+                        error = 'cancelled before SDK start for GPU readmission'
+                        event['reason'] = 'gpu_readmission'
+                    else:
+                        worker = None if status.get('verificationAttempt') else _stop_worker(directory)
+                        stop_process_group(status)
+                        _release_stopped_reservation(root, directory, status, worker)
+                        (directory / 'result.json').unlink(missing_ok=True)
+                        error = 'cancelled by user'
+                    status.update(state='cancelled', finishedAt=time.time(), error=error)
                     atomic_json(directory / 'status.json', status)
-                    append_event(directory, {'type': 'cancelled', 'jobId': id})
+                    append_event(directory, event)
                     _write_performance(directory, status=status)
                     ended_here = True
         elif status['state'] == 'running' and not (
@@ -1276,9 +1290,19 @@ def inspect(root, id, action='status', cursor=0, wait_seconds=0):
             break
         time.sleep(.1)
     result_path = directory / 'result.json'
+    result = None
+    if status['state'] == 'completed':
+        marker = next((row for row in reversed(events) if row.get('type') == 'result'), {})
+        if 'resultSha256' in marker:
+            data = result_path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != marker.get('resultSha256'):
+                raise ValueError('job result digest differs from its terminal event')
+            result = json.loads(data)
+        elif result_path.exists():
+            result = json.loads(result_path.read_bytes())
     return {**status, 'events': [row for row in events if row['sequence'] > int(cursor)],
             'cursor': events[-1]['sequence'] if events else 0,
-            'result': json.loads(result_path.read_text()) if status['state'] == 'completed' and result_path.exists() else None}
+            'result': result}
 
 
 def execute(directory, runner, finalize=None):

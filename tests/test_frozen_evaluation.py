@@ -214,8 +214,13 @@ class FrozenEvaluationTests(unittest.TestCase):
 
     def test_build_parent_binds_each_tasks_distinct_physical_duration(self):
         """Real frozen CPU inputs; native collision/runtime verification isolated here."""
+        import numpy as np
+        from runtime.records import _array_reference
         with tempfile.TemporaryDirectory() as name:
             root=Path(name).resolve();project,directory,manifest,world,_=self.fixture(root)
+            initial=_array_reference(directory,np.zeros((0,3),dtype=np.float32))
+            manifest['compiled']['initialState']={'streams':{'contacts':initial}}
+            manifest['assets'][initial['ref']]=initial['sha256']
             first=Task(**manifest['tasks'][0]);first.execution={'physicalSeconds':60}
             second=deepcopy(first);second.id='second';second.execution={'physicalSeconds':120}
             manifest['tasks']=[first.bind(world),second.bind(world)]
@@ -229,7 +234,9 @@ class FrozenEvaluationTests(unittest.TestCase):
             sources={filename:(directory/filename).read_text() for filename in manifest['sourceDigests']}
             payload=self.payload(operation='build',root=str(root),sourceFiles=sources)
             with patch.object(worker,'verify_inputs',return_value=set()),patch.object(worker,'runtime_key',return_value='fixture'):
-                self.assertTrue(worker.required_files(payload,manifest))
+                self.assertIn(directory/initial['ref'],worker.required_files(payload,manifest))
+                with self.assertRaisesRegex(ValueError,'initial state array is missing'):
+                    worker.required_files(payload,{**manifest,'assets':{}})
                 for mutation in ('old_fixed_default','missing_task','wrong_duration','swapped_durations'):
                     with self.subTest(mutation=mutation):
                         changed=deepcopy(manifest)

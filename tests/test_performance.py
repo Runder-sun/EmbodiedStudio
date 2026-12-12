@@ -110,10 +110,10 @@ jobs.shutdown_started(False)
                     if mode == 'worker': prefix['worker']['processToken'] = 'wrong'
                     atomic_json(self.job / 'performance.json', prefix)
                 original = jobs.atomic_json
-                def write(path, value):
+                def write(path, value, **options):
                     if mode == 'write' and path.name == 'performance.json':
                         raise OSError('diagnostic disk error')
-                    original(path, value)
+                    original(path, value, **options)
                 with patch('runtime.jobs.atomic_json', side_effect=write):
                     jobs.execute(self.job, lambda payload: {'passed': True}, lambda payload, value: value)
                 self.assertEqual(json.loads((self.job / 'status.json').read_text())['state'], 'completed')

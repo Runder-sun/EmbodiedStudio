@@ -717,6 +717,14 @@ def share_frozen_dependencies(directory, digests, previous=None):
                 link.replace(path)
 
 
+def copy_binding_arrays(source, target, compiled):
+    from runtime.records import array_references, expose_array
+    for reference in array_references(compiled['initialState']):
+        path = expose_array(source, target, reference)
+        if digest(path) != reference['sha256']:
+            raise ValueError('reused binding array hash mismatch: '+reference['ref'])
+
+
 def reuse_build_preview(root, project, output, key):
     """Reuse only checked bytes from the last published build of this project."""
     try:
@@ -734,7 +742,15 @@ def reuse_build_preview(root, project, output, key):
         with tempfile.TemporaryDirectory(dir=output) as staging:
             staged = Path(staging)
             for name in names:
-                shutil.copyfile(within(previous, name), staged/name)
+                source = within(previous, name)
+                if source != previous/name or not source.is_file():
+                    return False
+                try:
+                    os.link(source, staged/name, follow_symlinks=False)
+                except OSError as error:
+                    if error.errno not in (errno.EOPNOTSUPP, errno.EACCES, errno.EPERM, errno.EMLINK, errno.EXDEV):
+                        raise
+                    shutil.copyfile(source, staged/name)
                 if digest(staged/name) != expected[name]:
                     return False
             for name in names:
@@ -803,6 +819,7 @@ def build(payload, root):
         if binding_key and previous and previous[1].get('bindingInputDigest') == binding_key:
             compiled = deepcopy(previous[1]['compiled'])
             binding_origin = previous[1].get('bindingOriginRevision') or previous[1]['revision']
+            copy_binding_arrays(revisions/valid_id(binding_origin), temporary, compiled)
             progress('binding_reused', '复用相同物理输入的原生接口核验', revision=binding_origin)
         else:
             with measure('nativeBinding'):
@@ -3839,6 +3856,7 @@ def required_files(payload, result):
     if payload.get('revision') and result.get('revision') != payload['revision']:
         raise ValueError('worker result scene revision mismatch')
     if operation == 'build':
+        from runtime.records import array_references
         validate_protocol(result, 'sceneagent-build-v6')
         directory = project/'revisions'/valid_id(result['revision'])
         expected_sources = source_files(payload)
@@ -3856,6 +3874,9 @@ def required_files(payload, result):
         if set(result['frozenArtifactDigests']) != frozen_names:
             raise ValueError('build frozen artifact digest set is incomplete')
         required = {directory/'manifest.json', *(directory/name for name in frozen_names)}
+        for reference in array_references(result['compiled']['initialState']):
+            if result['assets'].get(reference['ref']) != reference['sha256']:
+                raise ValueError('frozen initial state array is missing from the build assets: '+reference['ref'])
         required.update(within(directory, name) for name in result['assets'])
         required.update(within(directory, name) for name in expected_sources)
         saved_diagnostics = json.loads((directory/'manifest.json').read_text()).get('diagnostics')

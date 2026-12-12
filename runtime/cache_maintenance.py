@@ -9,6 +9,10 @@ import re
 import shutil
 import stat
 import sys
+import time
+
+# Studio submits j_* jobs. Direct frozen evaluators use worker.py's job_<uuid4 hex>.
+JOB_NAME = re.compile(r'j_[A-Za-z0-9_-]+|job_[a-f0-9]{32}')
 
 RECEIPTS = ('status.json', 'result.json', 'request.json', 'worker-request.json',
             'worker-parent.json', 'worker-process.json', 'performance.json', 'candidate.json','worker-exit.json','interface-caches.json')
@@ -142,12 +146,16 @@ def process_snapshot(root, extra_paths=()):
     return live, blocked, unreadable
 
 
+class CacheBusy(ValueError):
+    pass
+
+
 def check_job(job, paths, live, blocked):
     state = json.loads((job / 'status.json').read_text())
     if state.get('jobId') != job.name or state.get('state') not in {'completed', 'failed', 'cancelled'}:
         raise ValueError('job is not terminal with matching identity')
     if job.name in blocked:
-        raise ValueError('live process references this job')
+        raise CacheBusy('live process references this job')
     for name in ('status.json', 'worker-parent.json', 'worker-process.json'):
         p = job / name
         if not p.exists():
@@ -159,7 +167,7 @@ def check_job(job, paths, live, blocked):
         for pid, token in identities.items():
             current = live.get(int(pid))
             if current is not None and (token is None or current == str(token)):
-                raise ValueError('recorded worker or child process remains alive')
+                raise CacheBusy('recorded worker or child process remains alive')
     result_path = job / 'result.json'
     if result_path.exists():
         result = json.loads(result_path.read_text())
@@ -237,7 +245,7 @@ def interface_cache_paths(job, result):
 
 def register_interface_caches(job, result):
     from runtime.records import atomic_json
-    if job.parent.name != 'jobs' or not re.fullmatch(r'j_[A-Za-z0-9_-]+',job.name):
+    if job.parent.name != 'jobs' or not JOB_NAME.fullmatch(job.name):
         return
     paths,_ = interface_cache_paths(job,result)
     if paths:
@@ -245,15 +253,16 @@ def register_interface_caches(job, result):
                                                   for p in paths})
 
 
-def reap(job):
+def reap(job, *, dry_run=False, retry=True):
     cache = job/'kit/cache/DerivedDataCache'
     registry = job/'interface-caches.json'
     if not (cache.is_dir() or registry.is_file()) or not sys.platform.startswith('linux') or not shutil.rmtree.avoids_symlink_attacks:
         return
     root = job.parent.parent
     try:
-        if job.parent.name != 'jobs' or not re.fullmatch(r'j_[A-Za-z0-9_-]+', job.name):
+        if job.parent.name != 'jobs' or not JOB_NAME.fullmatch(job.name):
             raise ValueError('unexpected job directory')
+        plain_path(job,root)
         with terminal_lock(job):
             paths = [plain_path(cache,root)] if cache.is_dir() else []
             seals = []
@@ -270,7 +279,7 @@ def reap(job):
             def check():
                 live,blocked,_ = process_snapshot(root,extra) if extra else process_snapshot(root)
                 if any(str(p) in blocked for p in extra):
-                    raise ValueError('live process references private interface directory')
+                    raise CacheBusy('live process references private interface directory')
                 check_job(job,paths,live,blocked)
             check()
             candidate = job/'candidate.json'
@@ -288,12 +297,41 @@ def reap(job):
             if (receipts != receipt_digests(job) or any(digest_file(p) != h for p,h in child_hashes.items())
                     or any(v != cache_fingerprint(p,root.stat().st_dev) for p,v in before.items())):
                 raise ValueError('cache or receipt changed')
-            for p in paths:
-                shutil.rmtree(p)
-            if receipts != receipt_digests(job):
-                raise RuntimeError('job receipts changed during maintenance')
             total = sum(v['allocatedBytes'] for v in before.values())
-            print('derived cache removed: '+str(total)+' allocated bytes', file=sys.stderr)
+            if not dry_run:
+                for p in paths:
+                    shutil.rmtree(p)
+                if receipts != receipt_digests(job):
+                    raise RuntimeError('job receipts changed during maintenance')
+                print('derived cache removed: '+str(total)+' allocated bytes', file=sys.stderr)
             return next(iter(before.values())) if len(paths)==1 else {'allocatedBytes':total,'directories':len(paths)}
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+        if retry and isinstance(error, (BlockingIOError, CacheBusy)):
+            # A final status poll can overlap publication. Release the lock and recheck everything.
+            time.sleep(1)
+            return reap(job, dry_run=dry_run, retry=False)
         print('derived cache maintenance skipped: '+str(error), file=sys.stderr)
+
+
+def sweep(root, *, apply=False):
+    root = root.resolve(strict=True)
+    for job in sorted(plain_path(root/'jobs',root).iterdir()):
+        if not JOB_NAME.fullmatch(job.name) or job.is_symlink() or not job.is_dir():
+            continue
+        result = reap(job, dry_run=not apply, retry=False)
+        if result:
+            yield {'jobId':job.name, 'allocatedBytes':result['allocatedBytes'], 'directories':result.get('directories',1)}
+
+
+if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root',type=Path)
+    parser.add_argument('--apply',action='store_true',help='remove only verified, unused job caches')
+    args = parser.parse_args()
+    total = count = 0
+    for row in sweep(args.root, apply=args.apply):
+        print(json.dumps(row),flush=True)
+        total += row['allocatedBytes']
+        count += 1
+    print(json.dumps({'applied':args.apply,'jobs':count,'allocatedBytes':total}))

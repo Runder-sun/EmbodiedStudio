@@ -1386,6 +1386,29 @@ test('automatic recovery reattaches the same terminal unloaded root before conti
   assert.equal(calls.length, 1);
 });
 
+test('automatic recovery anchors an interrupted first turn in the durable root start event', async t => {
+  for (const source of ['same root', 'child event', 'other thread', 'missing event']) await t.test(source, async t => {
+    const { project, host, codex, store, calls } = await fixture(t);
+    project.activeTurnId = null;
+    project.generation.status = 'recovering';
+    if (source !== 'missing event') await store.record(project.id, { type: 'codex', method: 'turn/started',
+      child: source === 'child event', params: { threadId: source === 'other thread' ? 'other-thread' : project.threadId,
+        turn: { id: 'initial-turn' } } });
+    let attached = 0;
+    codex.readThread = async () => ({ id: project.threadId, status: { type: attached ? 'idle' : 'notLoaded' },
+      turns: [{ id: 'initial-turn', status: 'interrupted', items: [] }] });
+    host.ensureThread = async (current, expectedId) => {
+      assert.equal(current, project); assert.equal(expectedId, project.threadId); attached++;
+    };
+    host.readNativeWork = async (current, native) => ({ ready: native.status.type === 'idle'
+      && current.generation.completedTurnIds?.includes('initial-turn'), completed: [] });
+    await host.recover(project);
+    assert.equal(attached, source === 'same root' ? 1 : 0);
+    assert.equal(calls.length, attached);
+    if (attached) assert.deepEqual(project.generation.completedTurnIds, ['initial-turn']);
+  });
+});
+
 test('automatic unloaded-root recovery preserves incomplete sources and asynchronous guards', async t => {
   const terminal = { id: 'original-thread', status: { type: 'notLoaded' }, turns: [{ id: 'initial-turn', status: 'failed', items: [] }] };
   const idle = { ...terminal, status: { type: 'idle' } };

@@ -1,6 +1,6 @@
 {
   "name": "embodiedstudio",
-  "version": "0.1.0-rc5",
+  "version": "0.1.0-rc6",
   "private": true,
   "type": "module",
   "description": "Task-driven robot simulation authoring, execution, and evaluation",
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.mjs",
+    "batch": "node examples/batch_host.mjs",
     "test": "node --test tests/*.test.mjs",
     "scene": "node src/cli.mjs"
   },

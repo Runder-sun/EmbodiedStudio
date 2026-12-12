@@ -154,6 +154,51 @@ class GenerationConsumerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'hash'):
             self.restored(report)
 
+    def publish_build(self, result):
+        revision = result['revision']
+        job = 'publication_'+revision
+        result.update(status='completed', publicationJobId=job)
+        path = self.project/'revisions'/revision/'manifest.json'
+        path.write_text(json.dumps(result))
+        directory = self.project.parent.parent/'jobs'/job
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory/'status.json').write_text(json.dumps({'jobId': job, 'state': 'completed'}))
+        (directory/'result.json').write_text(json.dumps({'projectId': 'p_test', 'revision': revision,
+            'publicationArtifactDigests': {result['artifacts']['manifest']: hashlib.sha256(path.read_bytes()).hexdigest()}}))
+
+    def test_legacy_binding_reuse_reads_only_verified_origin_arrays(self):
+        import copy
+        origin, ref, path = self.array_package('revisions/r_build')
+        origin.update(bindingOriginRevision='r_build', bindingInputDigest='b'*24, assets={ref['ref']: ref['sha256']})
+        origin['compiled']['frozenUsdSha256'] = 'a'*64
+        self.publish_build(origin)
+        inherited = copy.deepcopy(origin)
+        inherited.update(revision='r_reuse', artifacts={'manifest': 'projects/p_test/revisions/r_reuse/manifest.json'}, assets={})
+        directory = self.project/'revisions/r_reuse'; directory.mkdir()
+        self.publish_build(inherited)
+        report = self.array_report(inherited)
+        self.assertTrue(report['passed'], report['issues'])
+        self.assertEqual(self.restored(report)[0]['returned'], inherited)
+        self.assertFalse((directory/ref['ref']).exists())
+        for update in ({'bindingInputDigest': 'c'*24}, {'assets': {ref['ref']: ref['sha256']}}):
+            self.publish_build({**inherited, **update})
+            self.assertFalse(consume(self.project, 'g_test')['passed'])
+        self.publish_build(inherited)
+        path.write_bytes(path.read_bytes()[:-1]+b'X')
+        self.assertFalse(consume(self.project, 'g_test')['passed'])
+        with self.assertRaises((ValueError, OSError)):
+            self.restored(report)
+
+    def test_build_binding_reuse_copies_array_bytes_into_its_own_candidate(self):
+        from runtime.worker import copy_binding_arrays
+        build, ref, path = self.array_package('revisions/r_build')
+        candidate = self.project/'revisions/candidate'; candidate.mkdir()
+        copy_binding_arrays(path.parent.parent, candidate, build['compiled'])
+        self.assertEqual((candidate/ref['ref']).read_bytes(), path.read_bytes())
+        path.write_bytes(path.read_bytes()[:-1]+b'X')
+        with self.assertRaisesRegex(ValueError, 'hash mismatch'):
+            copy_binding_arrays(path.parent.parent, self.project/'revisions/next', build['compiled'])
+
     def test_nested_job_and_mcp_children_keep_independent_revision_scopes(self):
         first, unused, unused_path = self.array_package('revisions/r_first', revision='r_first')
         second, unused, second_path = self.array_package('revisions/r_second', revision='r_second', offset=1)

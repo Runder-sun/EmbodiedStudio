@@ -36,6 +36,17 @@ npm start
 
 源码包包含工作台和仿真运行器。场景资产可以用公开 GLB 链接，也可以接入自己的 USD、URDF 文件或已有资产库。 [资产接入（英文）](docs/assets.md)
 
+## 批量生成
+
+复制[任务清单示例](examples/batch.json)，先检查清单，再启动批次。第二条命令会启动工作台并实际调用已登录的 Codex，同一工作区只需启动一个工作台。
+
+```sh
+npm run batch -- examples/batch.json --check
+npm run batch -- examples/batch.json
+```
+
+保留批次编号、任务编号和原文，重启时使用同一条命令。用 `taskIds` 选取本次要启动的任务，用 `acceptedDeliveries` 指定整个批次需要多少份已验收交付。进度保存在工作区的 `.state/batch-批次编号.json`。[批量运行、显存预算与排队操作](docs/compute.md#batch-generation)
+
 ## 生成结果怎么用
 
 | 产出 | 可以拿来做什么 |
@@ -69,6 +80,8 @@ python -m tests.run_suite tests.test_runtime tests.test_planned_motion tests.tes
 [逐房复核、评分候选和盲测工具](docs/quality-validation.md) 包含实际布局对照、正反评分案例及可复算结果。
 
 ## 记录与交付性能
+
+冻结版本和交付包可复用已核验的预览与场景文件。升级后如何读取作业结果、在计算主机上预查可回收空间，见[存储与缓存维护说明](docs/compute.md#storage-and-cache-maintenance)。
 
 原始 JSONL 可直接读取，每个控制步在轨迹和索引持久发布后确认。[版本说明与两组并行验证](docs/recording-performance.md) 包含中断恢复、交付工具和实际吞吐。
 

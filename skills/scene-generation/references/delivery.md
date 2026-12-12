@@ -30,6 +30,12 @@ Studio preserves public events, source snapshots, frozen scenes, per-cycle physi
 
 Establish one mapping from selected inputs to intended uses and derive both robot formats from it. Read them back with standard readers. The independent reviewer checks semantics, permissions, and the original request. Repair export scripts, field mappings, paths, and formats within the project, then re-export from the same real episode. Use `generation_wait_system` only for an actual failure in trusted capture, the official reader environment, or system publication.
 
+### Limit temporary storage
+
+Read original inputs in place on the compute host and stream large data. Keep one editable staging tree per export. Build only the requested files. When a standalone startup check requires a copy, copy the selected revisions and their full dependency closure into a private temporary directory under this project's `delivery/`. Keep executions, original images, scores, failure and interruption evidence, verification results and resumable transfers outside that directory. Once the processes have exited and the evidence is durable, release only the disposable copies and private renderer caches you created. Preserve anything with uncertain ownership or live references.
+
+Keep whole workspaces, earlier exports and simulator caches out of the delivery package. The freezer can reuse verified immutable resources. Never hard-link editable drafts to frozen inputs. For a format repair, reuse original records and unchanged outputs. Keep published versions and their dependencies intact.
+
 ## Three products
 
 | Product | Output and use |

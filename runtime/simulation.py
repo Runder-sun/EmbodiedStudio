@@ -3313,28 +3313,28 @@ def export_preview(usd_path, path, bindings):
     usd_path, path = Path(usd_path), Path(path)
     with measure('previewMaterialPreflight'):
         _check_preview_materials(Usd.Stage.Open(str(usd_path)))
+    material_audit_path = usd_path.parent/'native-stage-audit.json'
+    material_audit = json.loads(material_audit_path.read_text()) if material_audit_path.is_file() else {}
+    if material_audit.get('mdl') is not None:
+        configure_native_materials(usd_path.parent, material_audit)
+    _ensure_app()
     import isaacsim.core.experimental.utils.app as app_utils
     from isaacsim.core.rendering_manager import RenderingManager as Render
     app_utils.enable_extension('omni.kit.asset_converter', enabled=True)
     import omni.kit.asset_converter as converter
     material_rendering = None
-    material_audit_path = usd_path.parent/'native-stage-audit.json'
-    if material_audit_path.is_file():
-        material_audit = json.loads(material_audit_path.read_text())
-        if material_audit.get('mdl') is not None:
-            from runtime import mdl
-            configure_native_materials(usd_path.parent, material_audit)
-            _ensure_app()
-            import isaacsim.core.experimental.utils.stage as stage_utils
-            opened, material_stage = stage_utils.open_stage(str(usd_path))
-            if not opened:
-                raise ValueError('could not open frozen MDL source for preview identity verification')
-            try:
-                material_rendering = mdl.verify_native_materials(material_stage, usd_path.parent, material_audit)
-            finally:
-                material_stage = None
-                if not stage_utils.close_stage():
-                    raise ValueError('could not close MDL preview verification stage')
+    if material_audit.get('mdl') is not None:
+        from runtime import mdl
+        import isaacsim.core.experimental.utils.stage as stage_utils
+        opened, material_stage = stage_utils.open_stage(str(usd_path))
+        if not opened:
+            raise ValueError('could not open frozen MDL source for preview identity verification')
+        try:
+            material_rendering = mdl.verify_native_materials(material_stage, usd_path.parent, material_audit)
+        finally:
+            material_stage = None
+            if not stage_utils.close_stage():
+                raise ValueError('could not close MDL preview verification stage')
     before_sha = _digest(usd_path)
     from runtime.preview_geometry import prepare as prepare_preview_geometry
     conversion_source, primitive_geometry = prepare_preview_geometry(usd_path, path.with_name('preview-source.usda'))

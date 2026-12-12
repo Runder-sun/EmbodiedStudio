@@ -98,6 +98,45 @@ class DeliveryArtifactsTests(unittest.TestCase):
             report = project.parent.parent / first['artifactRef']
             self.assertEqual(first['reportSha256'], hashlib.sha256(report.read_bytes()).hexdigest())
 
+    def test_only_a_matching_published_scene_can_supply_frozen_delivery_bytes(self):
+        for case in ('published','unpublished','tampered','different_mode','modified_draft','link','draft_alias'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as d:
+                project, source, ptr, binding, episodes = self.fixture(Path(d))
+                directory = project/'revisions/rev_test'
+                asset = directory/'dependencies/texture.bin'
+                asset.parent.mkdir(parents=True)
+                draft = source/'binary.bin'
+                shutil.copyfile(draft,asset)
+                sha = read_delivery.digest(asset)
+                ref = 'projects/p_test/revisions/rev_test/manifest.json'
+                build = dict(schema='sceneagent-build-v6',status='completed',projectId=project.name,
+                    revision='rev_test',publicationJobId='j_scene',artifacts={'manifest':ref},
+                    assets={'dependencies/texture.bin':sha},frozenArtifactDigests={})
+                (directory/'manifest.json').write_text(json.dumps(build))
+                job = project.parent.parent/'jobs/j_scene'
+                job.mkdir(parents=True)
+                (job/'status.json').write_text(json.dumps(dict(jobId=job.name,state='completed')))
+                (job/'result.json').write_text(json.dumps(dict(projectId=project.name,revision='rev_test',
+                    publicationArtifactDigests={ref:read_delivery.digest(directory/'manifest.json')})))
+                if case=='unpublished': (job/'result.json').unlink()
+                if case=='tampered': asset.write_bytes(b'x'*asset.stat().st_size)
+                if case=='different_mode': asset.chmod(0o755)
+                if case=='link':
+                    asset.unlink()
+                    asset.symlink_to(draft)
+                if case=='draft_alias':
+                    draft.unlink()
+                    draft.hardlink_to(asset)
+                if case=='modified_draft':
+                    draft.write_bytes(b'x'*draft.stat().st_size)
+                    with self.assertRaisesRegex(ValueError,'changed during freeze'):
+                        freeze(project,ptr,binding,episodes)
+                    continue
+                frozen,_ = freeze(project,ptr,binding,episodes)
+                self.assertEqual((frozen/'binary.bin').samefile(asset),case=='published')
+                draft.write_bytes(b'new editable working copy')
+                self.assertEqual(read_delivery.digest(frozen/'binary.bin'),sha)
+
     def test_separate_delivery_versions_share_only_verified_immutable_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             project,source,pointer,binding,episodes = self.fixture(Path(tmp))

@@ -235,6 +235,50 @@ def _package_scope(root, value, inherited):
     return (root/relative).parent
 
 
+def _published_build(root, revision):
+    if not isinstance(revision, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', revision):
+        raise ValueError('invalid binding revision')
+    relative = f'revisions/{revision}/manifest.json'
+    manifest_ref = f'projects/{root.name}/{relative}'
+    data = _archive_bytes(root, relative)
+    value = json.loads(data)
+    job = value.get('publicationJobId')
+    if (value.get('schema') != 'sceneagent-build-v6' or value.get('status') != 'completed'
+            or value.get('projectId') != root.name or value.get('revision') != revision
+            or value.get('artifacts', {}).get('manifest') != manifest_ref
+            or not isinstance(job, str) or not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}', job)):
+        raise ValueError('binding array requires its verified scene publication')
+    data_root = root.parent.parent
+    status = json.loads(_archive_bytes(data_root, f'jobs/{job}/status.json'))
+    receipt = json.loads(_archive_bytes(data_root, f'jobs/{job}/result.json'))
+    if (status.get('jobId') != job or status.get('state') != 'completed'
+            or receipt.get('projectId') != root.name or receipt.get('revision') != revision
+            or receipt.get('publicationArtifactDigests', {}).get(manifest_ref) != hashlib.sha256(data).hexdigest()):
+        raise ValueError('binding array publication does not match its frozen manifest')
+    return value
+
+
+def _legacy_binding_array(root, scope, ref, value):
+    # Older binding reuse copied the initial state without its independent NPYs.
+    current = _published_build(root, scope.name)
+    origin_revision = current.get('bindingOriginRevision')
+    initial = current.get('compiled', {}).get('initialState', {})
+    binding = current.get('bindingInputDigest')
+    usd = current.get('compiled', {}).get('frozenUsdSha256')
+    if (origin_revision in (None, scope.name) or ref in current.get('assets', {})
+            or value not in initial.get('streams', {}).values()
+            or not isinstance(binding, str) or not re.fullmatch(r'[a-f0-9]{24}', binding)
+            or not isinstance(usd, str) or not re.fullmatch(r'[a-f0-9]{64}', usd)):
+        raise FileNotFoundError(scope/ref)
+    source = _published_build(root, origin_revision)
+    if (source.get('bindingOriginRevision') != origin_revision or source.get('bindingInputDigest') != binding
+            or source['compiled'].get('initialState') != initial
+            or source['compiled'].get('frozenUsdSha256') != usd
+            or source.get('assets', {}).get(ref) != value['sha256']):
+        raise ValueError('binding array does not match its published origin')
+    return _archive_bytes(root, f'revisions/{origin_revision}/{ref}')
+
+
 def _array_media(root, value, scope):
     if scope is _UNRESOLVED_ARRAY_OWNER:
         raise ValueError('array package identity is missing its manifest')
@@ -260,6 +304,9 @@ def _array_media(root, value, scope):
         with block.open('rb') as stream:
             stream.seek(int(member[2])); data = stream.read(length)
         if len(data) != length:raise ValueError('incomplete packed array')
+    elif (scope is not None and scope.parent == root/'revisions' and not path.exists()
+            and re.fullmatch(r'arrays/[a-f0-9]{64}\.npy', ref) and Path(ref).stem == value['sha256']):
+        data = _legacy_binding_array(root, scope, ref, value)
     else:
         data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != value['sha256']:

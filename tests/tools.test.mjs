@@ -2326,3 +2326,28 @@ test('a check on another frozen revision can be cancelled without cancelling a r
   assert.ok(f.requests.some(r=>r.operation==='job' && r.action==='cancel' && r.jobId===check.jobId));
   assert.ok(!f.requests.some(r=>r.operation==='job' && r.action==='cancel' && r.jobId===run.jobId));
 });
+
+test('GPU readmission forwards only a guarded cancellation, even during a pending poll', async t => {
+  const actions = [];
+  const poll = Promise.withResolvers();
+  const f = await fixture(t, { remote: async ({ action, jobId }) => {
+    actions.push(action);
+    if (action === 'status') await poll.promise;
+    return { jobId, state: actions.length === 3 ? 'cancelled' : 'running', cursor: 1, events: [] };
+  } });
+  const job = { id: 'j_memory', generationId: f.scope.generationId, kind: 'build', durable: true,
+    status: 'running', payload: { task: { operation: 'build' } }, cursor: 1 };
+  f.project.jobs.push(job);
+  const request = { jobId: job.id, action: 'cancel_before_start' };
+  await assert.rejects(f.call('job', { ...request, generationId: 'another' }), /作用域/);
+  const running = await f.call('job', request);
+  assert.equal(running.status, 'running');
+  assert.equal(running.cancellationPending, false);
+  const pending = f.tools.refreshJob(f.project, job);
+  const guarded = f.tools.refreshJob(f.project, job, request);
+  poll.resolve();
+  await pending;
+  assert.equal((await guarded).status, 'cancelled');
+  assert.equal((await f.call('job', request)).status, 'cancelled');
+  assert.deepEqual(actions, ['cancel_before_start', 'status', 'cancel_before_start']);
+});

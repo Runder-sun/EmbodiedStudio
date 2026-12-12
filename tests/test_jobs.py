@@ -5,6 +5,34 @@ from runtime.jobs import submit, inspect, execute
 
 
 class JobsTests(unittest.TestCase):
+    def test_gpu_readmission_can_cancel_only_jobs_before_worker_start(self):
+        from unittest.mock import patch
+        from runtime import jobs
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            waiting = {'jobId': 'j1', 'state': 'running', 'pid': 900, 'processToken': 'fixture'}
+            job = root/'jobs/j1'
+            job.mkdir(parents=True)
+            jobs.atomic_json(job/'status.json', waiting)
+            jobs.atomic_json(job/'worker-request.json', {'operation': 'build'})
+            (job/'events.jsonl').write_text('')
+            with patch.object(jobs, 'stop_process_group') as stop:
+                (job/'kit.log').touch()
+                self.assertEqual(inspect(root, 'j1', 'cancel_before_start')['state'], 'running')
+                (job/'kit.log').unlink()
+                jobs.atomic_json(job/'worker-process.json', {'pid': 901})
+                self.assertEqual(inspect(root, 'j1', 'cancel_before_start')['state'], 'running')
+                (job/'worker-process.json').unlink()
+                jobs.atomic_json(job/'status.json', {**waiting, 'verificationAttempt': 'fixture'})
+                self.assertEqual(inspect(root, 'j1', 'cancel_before_start')['state'], 'running')
+                stop.assert_not_called()
+                jobs.atomic_json(job/'status.json', waiting)
+                result = inspect(root, 'j1', 'cancel_before_start')
+                self.assertEqual(result['state'], 'cancelled')
+                self.assertEqual(result['events'][-1]['reason'], 'gpu_readmission')
+                stop.assert_not_called()
+
     def test_recorded_frames_and_plain_native_files_start_without_gpu_admission(self):
         from unittest.mock import patch
         from runtime import gpu_reservation, jobs

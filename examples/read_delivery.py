@@ -304,13 +304,48 @@ def prior_delivery_files(parent):
     return {}
 
 
-def link_verified_delivery_file(candidate, target, row, mode):
+def published_scene_files(project, binding):
+    """Only immutable inputs of selected, published builds can back frozen exports."""
+    if binding.get('projectId') != project.name:
+        return
+    for selected in binding.get('environmentRefs', [{'revision': binding.get('revision')}]):
+        revision = selected['revision']
+        try:
+            if relative(revision).parts != (revision,):
+                continue
+            prefix = 'revisions/'+revision+'/'
+            with open_plain(project,prefix+'manifest.json') as stream:
+                raw = stream.read()
+            build = json.loads(raw)
+            ref = 'projects/'+project.name+'/'+prefix+'manifest.json'
+            job = build['publicationJobId']
+            if (relative(job).parts != (job,) or build['schema'] != 'sceneagent-build-v6'
+                    or build['status'] != 'completed' or build['projectId'] != project.name
+                    or build['revision'] != revision or build['artifacts']['manifest'] != ref):
+                continue
+            with open_plain(project.parent.parent,'jobs/'+job+'/status.json') as stream:
+                status = json.load(stream)
+            with open_plain(project.parent.parent,'jobs/'+job+'/result.json') as stream:
+                receipt = json.load(stream)
+            if (status['jobId'] != job or status['state'] != 'completed'
+                    or receipt['projectId'] != project.name or receipt['revision'] != revision
+                    or receipt['publicationArtifactDigests'][ref] != hashlib.sha256(raw).hexdigest()):
+                continue
+            for name, sha in {**build['assets'], **build['frozenArtifactDigests']}.items():
+                if name.startswith(('dependencies/', 'visuals/')) or name in ('scene-source.usda','preview.glb','preview-raw.glb'):
+                    yield sha, (project, prefix+name)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # An unavailable sharing hint must not block a verified independent copy.
+
+
+def link_verified_delivery_file(candidate, target, row, mode, incoming):
     if candidate is None:
         return False
     try:
         old = plain(*candidate)
         info = old.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size != row['bytes'] or stat.S_IMODE(info.st_mode) != mode:
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != row['bytes'] or stat.S_IMODE(info.st_mode) != mode
+                or os.path.samestat(info,os.fstat(incoming.fileno()))):
             return False
         os.link(old,target,follow_symlinks=False)
     except (ValueError, FileNotFoundError):
@@ -354,6 +389,7 @@ def freeze(project, pointer, binding, episodes, *, staging=None, witnesses=None,
         manifest = _manifest(temporary, pointer['sha256'], binding, episodes)
         copies = {}
         previous = prior_delivery_files(destination.parent)
+        scene_files = dict(published_scene_files(project, binding))
         frozen_mode = stat.S_IMODE((temporary/'manifest.json').stat().st_mode)
         def remember(row, target):
             if witnesses is None: return
@@ -393,7 +429,7 @@ def freeze(project, pointer, binding, episodes, *, staging=None, witnesses=None,
                         if error.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.EMLINK, errno.EXDEV):
                             raise
                         shutil.copyfile(copies[key], target)
-                elif link_verified_delivery_file(previous.get(key), target, row, frozen_mode):
+                elif link_verified_delivery_file(previous.get(key) or scene_files.get(row['sha256']), target, row, frozen_mode, incoming):
                     copy_verified_input(incoming,None,row)
                 else:
                     with target.open('x+b') as outgoing:

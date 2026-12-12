@@ -284,9 +284,32 @@ export class GenerationHost {
         && !terminal.has(generation.status) && !this._accepted(project) && !generation.cancelRequestedAt
         && !generation.waitingSystem && !project.activeTurnId && !this.hasApprovals(project) && !this.hasOpeningInput(project)
         && this._jobs(project).every(job => jobTerminal.has(job.status));
-      const complete = value => value?.id === threadId && known.size > 0 && Array.isArray(value.turns)
-        && value.turns.every(turn => typeof turn.id === 'string' && turn.id && ['completed', 'failed', 'interrupted'].includes(turn.status))
-        && [...known].every(turnId => value.turns.some(turn => turn.id === turnId));
+      const ended = value => value?.id === threadId && Array.isArray(value.turns)
+        && value.turns.every(turn => typeof turn.id === 'string' && turn.id && ['completed', 'failed', 'interrupted'].includes(turn.status));
+      const complete = value => ended(value) && known.size > 0 && [...known].every(turnId => value.turns.some(turn => turn.id === turnId));
+      const recovered = new Set();
+      if (!known.size && current() && ended(native)) {
+        const interrupted = new Set(native.turns.filter(turn => turn.status === 'interrupted').map(turn => turn.id));
+        if (interrupted.size) {
+          // A process exit can lose the first turn completion notification. Match its native
+          // interruption to the already recorded start of this exact generation and thread.
+          let trace;
+          try { trace = await this.store.trace(project.id); }
+          catch (error) {
+            if (!current()) return null;
+            generation.status = 'recovering';
+            generation.recoveryIssue = `原生中断轮次的本地开始记录未读回：${error.message}`;
+            await this._save(project);
+            return null;
+          }
+          if (!current()) return null;
+          for (const row of trace) if (row.type === 'codex' && row.method === 'turn/started' && row.child === false
+              && row.generationId === id && row.params?.threadId === threadId && interrupted.has(row.params?.turn?.id)) {
+            recovered.add(row.params.turn.id);
+            known.add(row.params.turn.id);
+          }
+        }
+      }
       if (current() && complete(native)) {
         try {
           await this.ensureThread(project, threadId);
@@ -294,6 +317,11 @@ export class GenerationHost {
           const attached = await this.codex.readThread(threadId, { includeTurns: true });
           if (!current()) return null;
           if (attached?.status?.type !== 'idle' || !complete(attached)) throw new Error('重新附着后的原生会话未返回完整空闲来源。');
+          if (recovered.size) {
+            if ([...recovered].some(id => !attached.turns.some(turn => turn.id === id && turn.status === 'interrupted')))
+              throw new Error('重新附着后的原生中断记录发生变化。');
+            generation.completedTurnIds = [...recovered];
+          }
           native = attached;
         } catch (error) {
           if (!current()) return null;

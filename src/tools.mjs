@@ -15,7 +15,7 @@ const canonical = value => Array.isArray(value) ? value.map(canonical) : value &
 export function jobPollReceipt(result, args) {
   const { events, ...state } = result;
   const receiptDigest = contentHash(canonical(state));
-  if (args.action !== 'cancel' && !['failed','cancelled'].includes(result.status)
+  if (!['cancel', 'cancel_before_start'].includes(args.action) && !['failed','cancelled'].includes(result.status)
       && !result.error && !result.cancellationPending && !events.length
       && args.cursor === result.cursor && args.knownReceipt === receiptDigest) {
     return { projectId:result.projectId, generationId:result.generationId, jobId:result.jobId,
@@ -439,6 +439,8 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
       await applyTerminal(project, job);
       return publicJob(project, job);
     }
+    const prestart = action === 'cancel_before_start';
+    if (prestart && (!job.payload || job.kind === 'check' || job.cancelRequested)) return publicJob(project, job);
     if ((action === 'cancel' || job.cancelRequested) && job.producedArtifacts && job.preparationPhase === 'produced_artifacts' && job.preparationTask) {
       job.cancelRequested = true;
       await store.save(project.id);
@@ -480,7 +482,8 @@ export function createTools({ store, remote, publish = () => {}, onJobTerminal =
     }
     if (inFlight.has(job.id)) {
       await inFlight.get(job.id);
-      if (action !== 'cancel' && (!retry || job.status === 'completed')) return publicJob(project, job);
+      if (prestart && terminal.has(job.status)) return publicJob(project, job);
+      if (!prestart && action !== 'cancel' && (!retry || job.status === 'completed')) return publicJob(project, job);
     }
     if (job.status === 'queued' && job.payload) {
       job.status = 'unknown';

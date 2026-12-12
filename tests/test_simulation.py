@@ -40,6 +40,39 @@ class FrozenIsaacContractsTests(unittest.TestCase):
                     environment._open_native(False)
                 start.assert_called_once_with()
 
+    def test_preview_cold_start_configures_materials_before_loading_sdk_extensions(self):
+        import builtins
+        from pathlib import Path
+        import sys
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        original = builtins.__import__
+
+        def cold_import(name, *args, **kwargs):
+            if name.startswith('isaacsim.core'):
+                raise ModuleNotFoundError("No module named 'isaacsim.core' before SDK startup", name='isaacsim.core')
+            return original(name, *args, **kwargs)
+
+        for audit in ('{}', '{"mdl": {}}'):
+            with self.subTest(audit=audit), tempfile.TemporaryDirectory() as name:
+                directory = Path(name)
+                (directory/'native-stage-audit.json').write_text(audit)
+                pxr = SimpleNamespace(Sdf=None, Usd=SimpleNamespace(Stage=Mock()), UsdGeom=None, UsdPhysics=None)
+                order = []
+
+                def initialize():
+                    order.append('sdk')
+                    raise RuntimeError('SDK startup reached')
+
+                with patch.dict(sys.modules, {'pxr': pxr}), patch('builtins.__import__', side_effect=cold_import), \
+                        patch.object(self.simulation, '_check_preview_materials'), \
+                        patch.object(self.simulation, 'configure_native_materials', side_effect=lambda *_: order.append('materials')), \
+                        patch.object(self.simulation, '_ensure_app', side_effect=initialize):
+                    with self.assertRaisesRegex(RuntimeError, 'SDK startup reached'):
+                        self.simulation.export_preview(directory/'scene-source.usda', directory/'preview.glb', {})
+                self.assertEqual(order, ['sdk'] if audit == '{}' else ['materials', 'sdk'])
+
     def test_render_geometry_guard_rejects_another_physics_clock(self):
         from unittest.mock import Mock
         environment = object.__new__(self.simulation.Environment)

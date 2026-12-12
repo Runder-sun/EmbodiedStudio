@@ -1,5 +1,6 @@
 """SYSTEM_VERIFICATION_ONLY: frozen-byte publication contracts; no SDK/scene acceptance."""
 from copy import deepcopy
+import errno
 import json
 from pathlib import Path
 import sys
@@ -111,6 +112,13 @@ class PreviewPublicationTests(unittest.TestCase):
         self.assertTrue(worker.reuse_build_preview(self.root, project, output, 'fixture-key'))
         for file in output.iterdir():
             self.assertEqual(file.read_bytes(), (self.directory/file.name).read_bytes())
+            self.assertTrue(file.samefile(self.directory/file.name))
+            file.unlink()
+        with patch.object(worker.os,'link',side_effect=OSError(errno.EXDEV,'cross-device')):
+            self.assertTrue(worker.reuse_build_preview(self.root,project,output,'fixture-key'))
+        for file in output.iterdir():
+            self.assertEqual(file.read_bytes(), (self.directory/file.name).read_bytes())
+            self.assertFalse(file.samefile(self.directory/file.name))
             file.unlink()
         (self.directory/'preview-raw.glb').write_bytes(b'modified')
         self.assertFalse(worker.reuse_build_preview(self.root, project, output, 'fixture-key'))

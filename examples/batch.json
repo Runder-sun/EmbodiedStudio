@@ -1,0 +1,17 @@
+{
+  "batchId": "workspaces",
+  "maxActiveGenerations": 2,
+  "requiredOutputs": ["generation", "evaluation"],
+  "tasks": [
+    {
+      "id": "desk",
+      "title": "Desk",
+      "prompt": "Build a desk with a notebook and a document tray. Define a task to put the notebook in the tray."
+    },
+    {
+      "id": "studio",
+      "title": "Art studio",
+      "prompt": "Build a small art studio with a workbench, a paintbrush and a brush holder. Define a task to place the brush in the holder."
+    }
+  ]
+}

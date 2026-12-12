@@ -36,6 +36,17 @@ Choose **Scene and evaluation environment** to start. Open the 3D view and scene
 
 The source package contains the workbench and runtime. You can give Studio a public GLB link, bring a local USD or URDF package, or register a library you already use. [Asset setup](docs/assets.md)
 
+## Batch generation
+
+Copy the [example manifest](examples/batch.json) and edit the prompts. Check the manifest before starting a batch. The second command starts the workbench and uses your signed-in Codex account. Run only one workbench per workspace.
+
+```sh
+npm run batch -- examples/batch.json --check
+npm run batch -- examples/batch.json
+```
+
+Run the same command to continue a batch. See [batch generation](docs/compute.md#batch-generation) for selection, accepted delivery targets, GPU budgets and recovery.
+
 ## Use the outputs
 
 | Output | What you can do with it |
@@ -69,6 +80,8 @@ For the full suite, run `python -m tests.run_suite` in a Linux Isaac Sim environ
 [Room comparisons, scoring examples, and blind replay](docs/quality-validation.md) cover room-by-room reviews and both kinds of grading error.
 
 ## Recording performance
+
+Studio can reuse verified preview and scene files across frozen versions and deliveries. The [storage and cache maintenance guide](docs/compute.md#storage-and-cache-maintenance) explains how to preview reclaimable space on Linux and how to read job results after upgrading.
 
 The recorder keeps directly readable JSONL and confirms each control step after its durable index publication. See the [release notes and two-group qualification](docs/recording-performance.md) for recovery, export helpers and measured throughput.
 
